@@ -407,11 +407,14 @@ SType IRBuilder::get_primitive_type(const DataType &dt) const {
       TI_ERROR("Type {} not supported.", dt->to_string());
     return t_fp64_;
   } else if (dt->is_primitive(PrimitiveTypeID::i8)) {
-    if (!caps_->get(cap::spirv_has_int8))
+    // declared with storage alone, as u8; check_small_int_use refuses what storage does not allow
+    if (!caps_->get(cap::spirv_has_int8) &&
+        !caps_->get(cap::spirv_has_8bit_storage))
       TI_ERROR("Type {} not supported.", dt->to_string());
     return t_int8_;
   } else if (dt->is_primitive(PrimitiveTypeID::i16)) {
-    if (!caps_->get(cap::spirv_has_int16))
+    if (!caps_->get(cap::spirv_has_int16) &&
+        !caps_->get(cap::spirv_has_16bit_storage))
       TI_ERROR("Type {} not supported.", dt->to_string());
     return t_int16_;
   } else if (dt->is_primitive(PrimitiveTypeID::i32)) {
@@ -1430,9 +1433,18 @@ void IRBuilder::register_value(std::string name, Value value) {
   if (it != value_name_tbl_.end() && it->second.flag != ValueKind::kConstant) {
     TI_ERROR("{} already exists.", name);
   }
-  this->debug_name(
-      spv::OpName, value,
-      fmt::format("{}_{}", name, value.stype.dt.to_string()));  // Debug info
+  // Without Int8/Int16 an 8- or 16-bit result may only be stored, converted or
+  // copied, and spirv-val counts a debug name as a use of it too
+  const bool narrow_without_arithmetic =
+      ((value.stype.id == t_int8_.id || value.stype.id == t_uint8_.id) &&
+       !caps_->get(cap::spirv_has_int8)) ||
+      ((value.stype.id == t_int16_.id || value.stype.id == t_uint16_.id) &&
+       !caps_->get(cap::spirv_has_int16));
+  if (!narrow_without_arithmetic) {
+    this->debug_name(
+        spv::OpName, value,
+        fmt::format("{}_{}", name, value.stype.dt.to_string()));  // Debug info
+  }
   value_name_tbl_[name] = value;
 }
 
