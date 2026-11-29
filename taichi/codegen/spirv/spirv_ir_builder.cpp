@@ -193,7 +193,9 @@ void IRBuilder::init_header() {
         .commit(&header_);
   }
 
-  if (caps_->get(cap::spirv_has_atomic_float_add)) {
+  // the extension that both AtomicFloat32AddEXT and AtomicFloat64AddEXT require
+  if (caps_->get(cap::spirv_has_atomic_float_add) ||
+      caps_->get(cap::spirv_has_atomic_float64_add)) {
     ib_.begin(spv::OpExtension)
         .add("SPV_EXT_shader_atomic_float_add")
         .commit(&header_);
