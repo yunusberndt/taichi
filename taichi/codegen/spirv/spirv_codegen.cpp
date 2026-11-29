@@ -926,11 +926,9 @@ class TaskCodegen : public IRVisitor {
     } else if (stmt->op_type == UnaryOpType::neg) {
       operand_val = ir_->cast(dst_type, operand_val);
       if (is_integral(dst_dt)) {
-        if (is_signed(dst_dt)) {
-          val = ir_->make_value(spv::OpSNegate, dst_type, operand_val);
-        } else {
-          TI_NOT_IMPLEMENTED
-        }
+        // OpSNegate is the two's complement on any integer type, so an unsigned operand wraps, as atomic_sub,
+        // which the frontend turns into an atomic add of the negated value, needs
+        val = ir_->make_value(spv::OpSNegate, dst_type, operand_val);
       } else if (is_real(dst_dt)) {
         val = ir_->make_value(spv::OpFNegate, dst_type, operand_val);
       } else {
