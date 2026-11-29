@@ -746,6 +746,7 @@ class TI_DLL_EXPORT VulkanDevice : public GraphicsDevice {
 
   VkQueue compute_queue_{VK_NULL_HANDLE};
   uint32_t compute_queue_family_index_{0};
+  uint64_t timestamp_mask_{0};
 
   VkQueue graphics_queue_{VK_NULL_HANDLE};
   uint32_t graphics_queue_family_index_{0};

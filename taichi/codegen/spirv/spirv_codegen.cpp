@@ -9,6 +9,7 @@
 #include "taichi/program/kernel.h"
 #include "taichi/ir/statements.h"
 #include "taichi/ir/ir.h"
+#include "taichi/ir/analysis.h"
 #include "taichi/util/line_appender.h"
 #include "taichi/codegen/spirv/kernel_utils.h"
 #include "taichi/codegen/spirv/spirv_ir_builder.h"
@@ -131,6 +132,21 @@ class TaskCodegen : public IRVisitor {
     ir_->init_header();
     kernel_function_ = ir_->new_function();  // void main();
     ir_->debug_name(spv::OpName, kernel_function_, "main");
+
+    // A shared array that a compare-and-swap loop writes to holds unsigned words, as the swap needs an integer
+    // pointer: 8- and 16-bit elements, every float (the float atomic features cover buffers alone) and mul.
+    for (auto *s : irpass::analysis::gather_statements(
+             task_ir_, [](Stmt *s) { return s->is<AtomicOpStmt>(); })) {
+      auto *atomic = s->as<AtomicOpStmt>();
+      auto *ptr = atomic->dest->cast<MatrixPtrStmt>();
+      const auto dt = atomic->dest->element_type().ptr_removed();
+      if (ptr && ptr->origin->is<AllocaStmt>() &&
+          ptr->origin->as<AllocaStmt>()->is_shared &&
+          (data_type_bits(dt) < 32 || is_real(dt) ||
+           atomic->op_type == AtomicOpType::mul)) {
+        word_arrays_.insert(ptr->origin);
+      }
+    }
 
     if (task_ir_->task_type == OffloadedTaskType::serial) {
       generate_serial_kernel(task_ir_);
@@ -286,8 +302,13 @@ class TaskCodegen : public IRVisitor {
     auto alloca_type = alloca->ret_type.ptr_removed();
     if (auto tensor_type = alloca_type->cast<TensorType>()) {
       auto elem_num = tensor_type->get_num_elements();
-      spirv::SType elem_type =
-          ir_->get_primitive_type(tensor_type->get_element_type());
+      const auto elem_dt = tensor_type->get_element_type();
+      spirv::SType elem_type = ir_->get_primitive_type(elem_dt);
+      if (word_arrays_.count(alloca)) {  // 8- and 16-bit elements pack four or two to a 32-bit word
+        const auto bytes = ir_->get_primitive_type_size(elem_dt);
+        elem_type = bytes < 4 ? ir_->u32_type() : ir_->get_primitive_uint_type(elem_dt);
+        elem_num = bytes < 4 ? (elem_num * bytes + 3) / 4 : elem_num;
+      }
       spirv::SType arr_type = ir_->get_array_type(elem_type, elem_num);
       if (alloca->is_shared) {  // for shared memory / workgroup memory
         ptr_val = ir_->alloca_workgroup_array(arr_type);
@@ -311,8 +332,23 @@ class TaskCodegen : public IRVisitor {
     auto dt = stmt->element_type().ptr_removed();
     if (stmt->offset_used_as_index()) {
       if (stmt->origin->is<AllocaStmt>()) {
-        spirv::SType ptr_type = ir_->get_pointer_type(
-            ir_->get_primitive_type(dt), origin_val.stype.storage_class);
+        spirv::SType elem_type = ir_->get_primitive_type(dt);
+        if (word_arrays_.count(stmt->origin)) {
+          const auto bytes = ir_->get_primitive_type_size(dt);
+          elem_type = bytes < 4 ? ir_->u32_type() : ir_->get_primitive_uint_type(dt);
+          if (bytes < 4) {  // the word holding the element, and the bit the element starts at within it
+            word_shifts_[stmt] = ir_->mul(
+                ir_->make_value(
+                    spv::OpBitwiseAnd, offset_val.stype, offset_val,
+                    ir_->uint_immediate_number(offset_val.stype, 4 / bytes - 1)),
+                ir_->uint_immediate_number(offset_val.stype, 8 * bytes));
+            offset_val = ir_->make_value(
+                spv::OpShiftRightLogical, offset_val.stype, offset_val,
+                ir_->uint_immediate_number(offset_val.stype, bytes == 1 ? 2 : 1));
+          }
+        }
+        spirv::SType ptr_type =
+            ir_->get_pointer_type(elem_type, origin_val.stype.storage_class);
         ptr_val = ir_->make_value(spv::OpAccessChain, ptr_type, origin_val,
                                   offset_val);
         if (stmt->origin->as<AllocaStmt>()->is_shared) {
@@ -337,15 +373,40 @@ class TaskCodegen : public IRVisitor {
   void visit(LocalLoadStmt *stmt) override {
     auto ptr = stmt->src;
     spirv::Value ptr_val = ir_->query_value(ptr->raw_name());
-    spirv::Value val = ir_->load_variable(
-        ptr_val, ir_->get_primitive_type(stmt->element_type()));
+    const auto dt = stmt->element_type();
+    spirv::Value val;
+    if (word_shifts_.count(ptr)) {
+      val = ir_->word_element(ir_->load_variable(ptr_val, ir_->u32_type()),
+                              word_shifts_.at(ptr), dt);
+    } else if (ptr->is<MatrixPtrStmt>() &&
+               word_arrays_.count(ptr->as<MatrixPtrStmt>()->origin) &&
+               !(is_integral(dt) && is_unsigned(dt))) {
+      val = ir_->make_value(
+          spv::OpBitcast, ir_->get_primitive_type(dt),
+          ir_->load_variable(ptr_val, ir_->get_primitive_uint_type(dt)));
+    } else {
+      val = ir_->load_variable(ptr_val, ir_->get_primitive_type(dt));
+    }
     ir_->register_value(stmt->raw_name(), val);
   }
 
   void visit(LocalStoreStmt *stmt) override {
     spirv::Value ptr_val = ir_->query_value(stmt->dest->raw_name());
     spirv::Value val = ir_->query_value(stmt->val->raw_name());
-    ir_->store_variable(ptr_val, val);
+    const auto dt = stmt->dest->element_type().ptr_removed();
+    if (word_shifts_.count(stmt->dest)) {  // storing the whole word would erase its other elements
+      ir_->atomic_operation_in_word(
+          ptr_val, word_shifts_.at(stmt->dest), val,
+          [](spirv::Value, spirv::Value stored) { return stored; }, dt);
+    } else if (stmt->dest->is<MatrixPtrStmt>() &&
+               word_arrays_.count(stmt->dest->as<MatrixPtrStmt>()->origin) &&
+               !(is_integral(dt) && is_unsigned(dt))) {
+      ir_->store_variable(
+          ptr_val, ir_->make_value(spv::OpBitcast,
+                                   ir_->get_primitive_uint_type(dt), val));
+    } else {
+      ir_->store_variable(ptr_val, val);
+    }
   }
 
   void visit(GetRootStmt *stmt) override {
@@ -565,15 +626,36 @@ class TaskCodegen : public IRVisitor {
   void visit(GlobalStoreStmt *stmt) override {
     spirv::Value val = ir_->query_value(stmt->val->raw_name());
 
-    store_buffer(stmt->dest, val);
+    if (stmt->dest->is<ThreadLocalPtrStmt>()) {  // a function variable, not a buffer
+      ir_->store_variable(ir_->query_value(stmt->dest->raw_name()), val);
+    } else {
+      store_buffer(stmt->dest, val);
+    }
   }
 
   void visit(GlobalLoadStmt *stmt) override {
     auto dt = stmt->element_type();
 
-    auto val = load_buffer(stmt->src, dt);
+    auto val = stmt->src->is<ThreadLocalPtrStmt>()
+                   ? ir_->load_variable(ir_->query_value(stmt->src->raw_name()),
+                                        ir_->get_primitive_type(dt))
+                   : load_buffer(stmt->src, dt);
 
     ir_->register_value(stmt->raw_name(), val);
+  }
+
+  void visit(ThreadLocalPtrStmt *stmt) override {
+    // Each invocation's thread-local storage is one function variable per offset, shared by the prologue, body
+    // and epilogue; scalarization leaves only primitive types here.
+    const auto dt = stmt->ret_type.ptr_removed();
+    TI_ERROR_IF(!dt->is<PrimitiveType>(),
+                "thread-local storage of {} is not supported on SPIR-V",
+                dt->to_string());
+    if (!tls_vars_.count(stmt->offset)) {
+      tls_vars_[stmt->offset] =
+          ir_->alloca_variable(ir_->get_primitive_type(dt));
+    }
+    ir_->register_value(stmt->raw_name(), tls_vars_.at(stmt->offset));
   }
 
   void visit(ArgLoadStmt *stmt) override {
@@ -1401,6 +1483,35 @@ class TaskCodegen : public IRVisitor {
     const std::unordered_set<std::string> shuffle_ops{
         "subgroupShuffleDown", "subgroupShuffleUp", "subgroupShuffle"};
 
+    // A subgroup operation needs its feature on the device, and on 8/16/64-bit integers or f16 also
+    // shaderSubgroupExtendedTypes (VUID-RuntimeSpirv-None-06275): fail here rather than emit invalid SPIR-V.
+    if (starts_with(stmt->func_name, "subgroup")) {
+      const DeviceCapability needed =
+          stmt->func_name == "subgroupBroadcast"
+              ? DeviceCapability::spirv_has_subgroup_ballot
+          : reduction_ops.count(stmt->func_name) ||
+                  inclusive_scan_ops.count(stmt->func_name)
+              ? DeviceCapability::spirv_has_subgroup_arithmetic
+          : stmt->func_name == "subgroupShuffle"
+              ? DeviceCapability::spirv_has_subgroup_shuffle
+          : shuffle_ops.count(stmt->func_name)
+              ? DeviceCapability::spirv_has_subgroup_shuffle_relative
+              : DeviceCapability::spirv_has_subgroup_basic;
+      TI_ERROR_IF(!caps_->get(DeviceCapability::spirv_has_subgroup_basic) ||
+                      !caps_->get(needed),
+                  "{}: the device does not support this subgroup operation",
+                  stmt->func_name);
+      if (!stmt->args.empty()) {
+        const auto dt = stmt->args[0]->ret_type;
+        TI_ERROR_IF(((is_integral(dt) && !dt->is_primitive(PrimitiveTypeID::u1) &&
+                      data_type_bits(dt) != 32) ||
+                     dt->is_primitive(PrimitiveTypeID::f16)) &&
+                        !caps_->get(DeviceCapability::spirv_has_subgroup_extended_types),
+                    "{} on {}: the device lacks shaderSubgroupExtendedTypes",
+                    stmt->func_name, data_type_name(dt));
+      }
+    }
+
     if (stmt->func_name == "workgroupBarrier") {
       ir_->make_inst(
           spv::OpControlBarrier,
@@ -1446,7 +1557,18 @@ class TaskCodegen : public IRVisitor {
       val = ir_->cast(ir_->i32_type(), ir_->get_subgroup_invocation_id());
     } else if (stmt->func_name == "subgroupBroadcast") {
       auto value = ir_->query_value(stmt->args[0]->raw_name());
-      auto index = ir_->query_value(stmt->args[1]->raw_name());
+      // The invocation id must be unsigned, and before SPIR-V 1.5 a constant
+      spirv::Value index;
+      if (auto *constant = stmt->args[1]->cast<ConstStmt>()) {
+        index = ir_->uint_immediate_number(ir_->u32_type(),
+                                           constant->val.val_as_int64());
+      } else {
+        TI_ERROR_IF(caps_->get(DeviceCapability::spirv_version) < 0x10500,
+                    "subgroupBroadcast: before SPIR-V 1.5 the invocation id "
+                    "must be a constant");
+        index = ir_->cast(ir_->u32_type(),
+                          ir_->query_value(stmt->args[1]->raw_name()));
+      }
       val = ir_->make_value(
           spv::OpGroupNonUniformBroadcast, value.stype,
           ir_->int_immediate_number(ir_->i32_type(), spv::ScopeSubgroup), value,
@@ -1515,7 +1637,9 @@ class TaskCodegen : public IRVisitor {
           group_op, arg);
     } else if (shuffle_ops.find(stmt->func_name) != shuffle_ops.end()) {
       auto arg0 = ir_->query_value(stmt->args[0]->raw_name());
-      auto arg1 = ir_->query_value(stmt->args[1]->raw_name());
+      // the invocation id or delta must be unsigned
+      auto arg1 = ir_->cast(ir_->u32_type(),
+                            ir_->query_value(stmt->args[1]->raw_name()));
       auto stype = ir_->get_primitive_type(stmt->args[0]->ret_type);
       spv::Op spv_op;
 
@@ -1539,52 +1663,70 @@ class TaskCodegen : public IRVisitor {
 
   void visit(AtomicOpStmt *stmt) override {
     const auto dt = stmt->dest->element_type().ptr_removed();
+    spirv::Value dest_val = ir_->query_value(stmt->dest->raw_name());
+    // Shared arrays have already created an accesschain, use it directly.
+    const bool dest_is_ptr = dest_val.stype.flag == TypeKind::kPtr;
+
+    // Fail here rather than crash the driver: 64-bit atomics and the f64 emulation need the device's 64-bit
+    // atomics where the target lives, and no lock-free emulation of them exists on 32-bit atomics.
+    if (data_type_bits(dt) == 64 &&
+        !caps_->get(dest_is_ptr ? DeviceCapability::spirv_has_shared_atomic_int64
+                                : DeviceCapability::spirv_has_atomic_int64) &&
+        !(!dest_is_ptr && dt->is_primitive(PrimitiveTypeID::f64) &&
+          stmt->op_type == AtomicOpType::add &&
+          caps_->get(DeviceCapability::spirv_has_atomic_float64_add))) {
+      TI_ERROR("atomic {} on {}: the device has no 64-bit atomics on {}",
+               atomic_op_type_name(stmt->op_type), data_type_name(dt),
+               dest_is_ptr ? "shared arrays" : "global fields");
+    }
+    // 8- and 16-bit elements take a compare-and-swap loop on their 32-bit word, but for a native f16 add
+    const bool in_word =
+        data_type_bits(dt) < 32 &&
+        !(!dest_is_ptr && dt->is_primitive(PrimitiveTypeID::f16) &&
+          stmt->op_type == AtomicOpType::add &&
+          caps_->get(DeviceCapability::spirv_has_atomic_float16_add));
 
     spirv::Value data = ir_->query_value(stmt->val->raw_name());
     spirv::Value val;
     bool use_subgroup_reduction = false;
 
+    spirv::Value scope_subgroup =
+        ir_->int_immediate_number(ir_->i32_type(), spv::ScopeSubgroup);
+
+    // A thread-local reduction first combines the subgroup's values, so one atomic per subgroup reaches memory;
+    // group operations on 8/16/64-bit integers and f16 need shaderSubgroupExtendedTypes (VUID-RuntimeSpirv-None-06275).
     if (stmt->is_reduction &&
-        caps_->get(DeviceCapability::spirv_has_subgroup_arithmetic)) {
+        caps_->get(DeviceCapability::spirv_has_subgroup_basic) &&
+        caps_->get(DeviceCapability::spirv_has_subgroup_arithmetic) &&
+        (data_type_bits(dt) == 32 || dt->is_primitive(PrimitiveTypeID::f64) ||
+         caps_->get(DeviceCapability::spirv_has_subgroup_extended_types))) {
       spv::Op atomic_op = spv::OpNop;
-      bool negation = false;
       if (is_integral(dt)) {
-        if (stmt->op_type == AtomicOpType::add) {
-          atomic_op = spv::OpGroupIAdd;
-        } else if (stmt->op_type == AtomicOpType::sub) {
-          atomic_op = spv::OpGroupIAdd;
-          negation = true;
+        if (stmt->op_type == AtomicOpType::add ||
+            stmt->op_type == AtomicOpType::sub) {
+          atomic_op = spv::OpGroupNonUniformIAdd;
         } else if (stmt->op_type == AtomicOpType::min) {
-          atomic_op = is_signed(dt) ? spv::OpGroupSMin : spv::OpGroupUMin;
+          atomic_op = is_signed(dt) ? spv::OpGroupNonUniformSMin
+                                    : spv::OpGroupNonUniformUMin;
         } else if (stmt->op_type == AtomicOpType::max) {
-          atomic_op = is_signed(dt) ? spv::OpGroupSMax : spv::OpGroupUMax;
+          atomic_op = is_signed(dt) ? spv::OpGroupNonUniformSMax
+                                    : spv::OpGroupNonUniformUMax;
         }
       } else if (is_real(dt)) {
-        if (stmt->op_type == AtomicOpType::add) {
-          atomic_op = spv::OpGroupFAdd;
-        } else if (stmt->op_type == AtomicOpType::sub) {
-          atomic_op = spv::OpGroupFAdd;
-          negation = true;
+        if (stmt->op_type == AtomicOpType::add ||
+            stmt->op_type == AtomicOpType::sub) {
+          atomic_op = spv::OpGroupNonUniformFAdd;
         } else if (stmt->op_type == AtomicOpType::min) {
-          atomic_op = spv::OpGroupFMin;
+          atomic_op = spv::OpGroupNonUniformFMin;
         } else if (stmt->op_type == AtomicOpType::max) {
-          atomic_op = spv::OpGroupFMax;
+          atomic_op = spv::OpGroupNonUniformFMax;
         }
       }
 
       if (atomic_op != spv::OpNop) {
-        spirv::Value scope_subgroup =
-            ir_->int_immediate_number(ir_->i32_type(), 3);
-        spirv::Value operation_reduce = ir_->const_i32_zero_;
-        if (negation) {
-          if (is_integral(dt)) {
-            data = ir_->make_value(spv::OpSNegate, data.stype, data);
-          } else {
-            data = ir_->make_value(spv::OpFNegate, data.stype, data);
-          }
-        }
+        // the total of the invocations reducing together, which a sub then subtracts whole
         data = ir_->make_value(atomic_op, ir_->get_primitive_type(dt),
-                               scope_subgroup, operation_reduce, data);
+                               scope_subgroup, spv::GroupOperationReduce, data);
         val = data;
         use_subgroup_reduction = true;
       }
@@ -1594,9 +1736,9 @@ class TaskCodegen : public IRVisitor {
     spirv::Label merge_label;
 
     if (use_subgroup_reduction) {
-      spirv::Value subgroup_id = ir_->get_subgroup_invocation_id();
-      spirv::Value cond = ir_->make_value(spv::OpIEqual, ir_->bool_type(),
-                                          subgroup_id, ir_->const_i32_zero_);
+      // one of exactly those invocations applies the total, even where the subgroup has not reconverged
+      spirv::Value cond = ir_->make_value(spv::OpGroupNonUniformElect,
+                                          ir_->bool_type(), scope_subgroup);
 
       then_label = ir_->new_label();
       merge_label = ir_->new_label();
@@ -1607,12 +1749,33 @@ class TaskCodegen : public IRVisitor {
     }
 
     spirv::Value addr_ptr;
-    spirv::Value dest_val = ir_->query_value(stmt->dest->raw_name());
-    // Shared arrays have already created an accesschain, use it directly.
-    const bool dest_is_ptr = dest_val.stype.flag == TypeKind::kPtr;
+    spirv::Value shift;  // where an in_word element starts within its word
 
-    if (dt->is_primitive(PrimitiveTypeID::f64)) {
-      if (caps_->get(DeviceCapability::spirv_has_atomic_float64_add) &&
+    if (in_word && dest_is_ptr) {
+      addr_ptr = dest_val;
+      shift = word_shifts_.at(stmt->dest);
+    } else if (in_word) {
+      shift = ir_->make_value(
+          spv::OpShiftLeftLogical, dest_val.stype,
+          ir_->make_value(spv::OpBitwiseAnd, dest_val.stype, dest_val,
+                          ir_->uint_immediate_number(dest_val.stype, 3)),
+          ir_->uint_immediate_number(dest_val.stype, 3));
+      if (dest_val.stype.dt == PrimitiveType::u64) {  // a physical address: the word lies at it with the low two bits cleared
+        addr_ptr = ir_->make_value(
+            spv::OpConvertUToPtr,
+            ir_->get_pointer_type(ir_->u32_type(),
+                                  spv::StorageClassPhysicalStorageBuffer),
+            ir_->make_value(
+                spv::OpBitwiseAnd, dest_val.stype, dest_val,
+                ir_->uint_immediate_number(dest_val.stype, ~uint64_t(3))));
+        addr_ptr.flag = ValueKind::kPhysicalPtr;
+        shift = ir_->make_value(spv::OpUConvert, ir_->u32_type(), shift);
+      } else {
+        addr_ptr = at_buffer(stmt->dest, PrimitiveType::u32);  // the byte offset shifted onto its word
+      }
+    } else if (dt->is_primitive(PrimitiveTypeID::f64)) {
+      if (!dest_is_ptr &&
+          caps_->get(DeviceCapability::spirv_has_atomic_float64_add) &&
           stmt->op_type == AtomicOpType::add) {
         addr_ptr = at_buffer(stmt->dest, dt);
       } else {
@@ -1621,7 +1784,8 @@ class TaskCodegen : public IRVisitor {
                        : at_buffer(stmt->dest, ir_->get_taichi_uint_type(dt));
       }
     } else if (dt->is_primitive(PrimitiveTypeID::f32)) {
-      if (caps_->get(DeviceCapability::spirv_has_atomic_float_add) &&
+      if (!dest_is_ptr &&
+          caps_->get(DeviceCapability::spirv_has_atomic_float_add) &&
           stmt->op_type == AtomicOpType::add) {
         addr_ptr = at_buffer(stmt->dest, dt);
       } else {
@@ -1635,7 +1799,41 @@ class TaskCodegen : public IRVisitor {
 
     auto ret_type = ir_->get_primitive_type(dt);
 
-    if (is_real(dt)) {
+    if (in_word) {
+      std::function<spirv::Value(spirv::Value, spirv::Value)> op;
+      if (stmt->op_type == AtomicOpType::add) {
+        op = [&](spirv::Value a, spirv::Value b) { return ir_->add(a, b); };
+      } else if (stmt->op_type == AtomicOpType::sub) {
+        op = [&](spirv::Value a, spirv::Value b) { return ir_->sub(a, b); };
+      } else if (stmt->op_type == AtomicOpType::mul) {
+        op = [&](spirv::Value a, spirv::Value b) { return ir_->mul(a, b); };
+      } else if (stmt->op_type == AtomicOpType::min) {
+        op = [&](spirv::Value a, spirv::Value b) {
+          return ir_->call_glsl450(
+              a.stype, is_real(dt) ? /*FMin*/ 37 : is_signed(dt) ? /*SMin*/ 39 : /*UMin*/ 38, a, b);
+        };
+      } else if (stmt->op_type == AtomicOpType::max) {
+        op = [&](spirv::Value a, spirv::Value b) {
+          return ir_->call_glsl450(
+              a.stype, is_real(dt) ? /*FMax*/ 40 : is_signed(dt) ? /*SMax*/ 42 : /*UMax*/ 41, a, b);
+        };
+      } else if (stmt->op_type == AtomicOpType::bit_or) {
+        op = [&](spirv::Value a, spirv::Value b) {
+          return ir_->make_value(spv::OpBitwiseOr, a.stype, a, b);
+        };
+      } else if (stmt->op_type == AtomicOpType::bit_and) {
+        op = [&](spirv::Value a, spirv::Value b) {
+          return ir_->make_value(spv::OpBitwiseAnd, a.stype, a, b);
+        };
+      } else if (stmt->op_type == AtomicOpType::bit_xor) {
+        op = [&](spirv::Value a, spirv::Value b) {
+          return ir_->make_value(spv::OpBitwiseXor, a.stype, a, b);
+        };
+      } else {
+        TI_NOT_IMPLEMENTED
+      }
+      val = ir_->atomic_operation_in_word(addr_ptr, shift, data, op, dt);
+    } else if (is_real(dt)) {
       spv::Op atomic_fp_op;
       if (stmt->op_type == AtomicOpType::add) {
         atomic_fp_op = spv::OpAtomicFAddEXT;
@@ -1644,12 +1842,14 @@ class TaskCodegen : public IRVisitor {
       bool use_native_atomics = false;
 
       if (dt->is_primitive(PrimitiveTypeID::f64)) {
-        if (caps_->get(DeviceCapability::spirv_has_atomic_float64_add) &&
+        if (!dest_is_ptr &&
+            caps_->get(DeviceCapability::spirv_has_atomic_float64_add) &&
             stmt->op_type == AtomicOpType::add) {
           use_native_atomics = true;
         }
       } else if (dt->is_primitive(PrimitiveTypeID::f32)) {
-        if (caps_->get(DeviceCapability::spirv_has_atomic_float_add) &&
+        if (!dest_is_ptr &&
+            caps_->get(DeviceCapability::spirv_has_atomic_float_add) &&
             stmt->op_type == AtomicOpType::add) {
           use_native_atomics = true;
         }
@@ -1678,7 +1878,9 @@ class TaskCodegen : public IRVisitor {
         op = spv::OpAtomicISub;
         use_native_atomics = true;
       } else if (stmt->op_type == AtomicOpType::mul) {
-        addr_ptr = at_buffer(stmt->dest, ir_->get_taichi_uint_type(dt));
+        addr_ptr = dest_is_ptr
+                       ? dest_val
+                       : at_buffer(stmt->dest, ir_->get_taichi_uint_type(dt));
         val = ir_->integer_atomic(stmt->op_type, addr_ptr, data, dt);
         use_native_atomics = false;
       } else if (stmt->op_type == AtomicOpType::min) {
@@ -1701,10 +1903,13 @@ class TaskCodegen : public IRVisitor {
       }
 
       if (use_native_atomics) {
-        auto uint_type = ir_->get_primitive_uint_type(dt);
+        // a shared array that a swap loop also writes holds unsigned words, and the op runs on those
+        auto atomic_type = addr_ptr.stype.element_type_id == ret_type.id
+                               ? ret_type
+                               : ir_->get_primitive_uint_type(dt);
 
-        if (data.stype.id != addr_ptr.stype.element_type_id) {
-          data = ir_->make_value(spv::OpBitcast, ret_type, data);
+        if (data.stype.id != atomic_type.id) {
+          data = ir_->make_value(spv::OpBitcast, atomic_type, data);
         }
 
         // Semantics = (UniformMemory 0x40) | (AcquireRelease 0x8)
@@ -1713,7 +1918,7 @@ class TaskCodegen : public IRVisitor {
             ir_->uint_immediate_number(
                 ir_->u32_type(), spv::MemorySemanticsAcquireReleaseMask |
                                      spv::MemorySemanticsUniformMemoryMask));
-        val = ir_->make_value(op, ret_type, addr_ptr,
+        val = ir_->make_value(op, atomic_type, addr_ptr,
                               /*scope=*/ir_->const_i32_one_,
                               /*semantics=*/ir_->const_i32_zero_, data);
 
@@ -2080,6 +2285,11 @@ class TaskCodegen : public IRVisitor {
 
     ir_->debug_name(spv::OpName, total_invocs, total_invocs_name);
 
+    // thread-local storage is set up once per invocation, before its grid-stride loop
+    if (stmt->tls_prologue) {
+      stmt->tls_prologue->accept(this);
+    }
+
     // Must get init label after making value(to make sure they are correct)
     spirv::Label init_label = ir_->current_label();
     spirv::Label head_label = ir_->new_label();
@@ -2117,6 +2327,11 @@ class TaskCodegen : public IRVisitor {
     // loop merge
     ir_->start_label(merge_label);
 
+    // and reduced into its destination once per invocation, after the loop
+    if (stmt->tls_epilogue) {
+      stmt->tls_epilogue->accept(this);
+    }
+
     ir_->make_inst(spv::OpReturn);
     ir_->make_inst(spv::OpFunctionEnd);
 
@@ -2148,6 +2363,10 @@ class TaskCodegen : public IRVisitor {
 
     auto loop_index_var = ir_->alloca_variable(ir_->u32_type());
     ir_->store_variable(loop_index_var, invoc_index);
+
+    if (stmt->tls_prologue) {  // once per invocation, as in range_for
+      stmt->tls_prologue->accept(this);
+    }
 
     ir_->make_inst(spv::OpBranch, loop_head);
     ir_->start_label(loop_head);
@@ -2183,6 +2402,10 @@ class TaskCodegen : public IRVisitor {
       ir_->make_inst(spv::OpBranch, loop_head);
     }
     ir_->start_label(loop_merge);
+
+    if (stmt->tls_epilogue) {
+      stmt->tls_epilogue->accept(this);
+    }
 
     ir_->make_inst(spv::OpReturn);       // return;
     ir_->make_inst(spv::OpFunctionEnd);  // } Close kernel
@@ -2395,6 +2618,8 @@ class TaskCodegen : public IRVisitor {
       args_struct_types_[element.first] = spirv_type;
     }
 
+    check_narrow_in(ctx_attribs_->args_type(),
+                    "the argument buffer (a uniform buffer)", true);
     args_buffer_value_ =
         ir_->uniform_struct_argument(args_struct_type_, 0, 0, "args");
   }
@@ -2475,6 +2700,7 @@ class TaskCodegen : public IRVisitor {
     }
 
     argpack_types_[arg_id] = argpack_struct_type;
+    check_narrow_in(argpack_type, "an argument pack (a uniform buffer)", true);
     argpack_buffer_values_[arg_id] = ir_->uniform_struct_argument(
         argpack_struct_type, 0, binding, buffer_name);
     return argpack_buffer_values_[arg_id];
@@ -2522,8 +2748,45 @@ class TaskCodegen : public IRVisitor {
       }
     }
 
+    check_narrow_in(ctx_attribs_->rets_type(),
+                    "the return buffer (a storage buffer)", false);
     ret_buffer_value_ =
         ir_->buffer_struct_argument(ret_struct_type_, 0, 1, "rets");
+  }
+
+  // Fails where an 8- or 16-bit value would sit in a storage or uniform buffer whose access the device lacks
+  // (VUID-RuntimeSpirv-storageBuffer8BitAccess-06328, -06329, -storageBuffer16BitAccess-06331, -06332)
+  void check_narrow_in(const Type *type, const char *memory, bool uniform) {
+    if (auto struct_type = type->cast<lang::StructType>()) {
+      for (auto &element : struct_type->elements()) {
+        check_narrow_in(element.type, memory, uniform);
+      }
+    } else if (auto tensor_type = type->cast<TensorType>()) {
+      check_narrow_in(tensor_type->get_element_type(), memory, uniform);
+    } else if (type->is_primitive(PrimitiveTypeID::i8) ||
+               type->is_primitive(PrimitiveTypeID::u8)) {
+      TI_ERROR_IF(
+          !caps_->get(
+              uniform
+                  ? DeviceCapability::spirv_has_uniform_and_storage_buffer_8bit_access
+                  : DeviceCapability::spirv_has_storage_buffer_8bit_access),
+          "{} in {} needs the device's {}, which it lacks", type->to_string(),
+          memory,
+          uniform ? "uniformAndStorageBuffer8BitAccess"
+                  : "storageBuffer8BitAccess");
+    } else if (type->is_primitive(PrimitiveTypeID::i16) ||
+               type->is_primitive(PrimitiveTypeID::u16) ||
+               type->is_primitive(PrimitiveTypeID::f16)) {
+      TI_ERROR_IF(
+          !caps_->get(
+              uniform
+                  ? DeviceCapability::spirv_has_uniform_and_storage_buffer_16bit_access
+                  : DeviceCapability::spirv_has_storage_buffer_16bit_access),
+          "{} in {} needs the device's {}, which it lacks", type->to_string(),
+          memory,
+          uniform ? "uniformAndStorageBuffer16BitAccess"
+                  : "storageBuffer16BitAccess");
+    }
   }
 
   std::vector<BufferBind> get_buffer_binds() {
@@ -2635,6 +2898,9 @@ class TaskCodegen : public IRVisitor {
   std::unordered_map<const Stmt *, BufferInfo> ptr_to_buffers_;
   std::unordered_map<std::vector<int>, Value, hashing::Hasher<std::vector<int>>>
       argid_to_tex_value_;
+  std::unordered_set<const Stmt *> word_arrays_;  // shared arrays held as unsigned words
+  std::unordered_map<const Stmt *, spirv::Value> word_shifts_;  // where a packed element starts in its word
+  std::unordered_map<std::size_t, spirv::Value> tls_vars_;  // thread-local storage, by offset
 };
 }  // namespace
 

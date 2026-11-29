@@ -161,6 +161,8 @@ inline TypedConstant get_max_value(DataType dt) {
     return {dt, std::numeric_limits<uint32>::max()};
   } else if (dt->is_primitive(PrimitiveTypeID::u64)) {
     return {dt, std::numeric_limits<uint64>::max()};
+  } else if (dt->is_primitive(PrimitiveTypeID::f16)) {
+    return {dt, float32(65504)};  // f16's largest finite value
   } else if (dt->is_primitive(PrimitiveTypeID::f32)) {
     return {dt, std::numeric_limits<float32>::max()};
   } else if (dt->is_primitive(PrimitiveTypeID::f64)) {
@@ -189,6 +191,8 @@ inline TypedConstant get_min_value(DataType dt) {
     return {dt, std::numeric_limits<uint32>::lowest()};
   } else if (dt->is_primitive(PrimitiveTypeID::u64)) {
     return {dt, std::numeric_limits<uint64>::lowest()};
+  } else if (dt->is_primitive(PrimitiveTypeID::f16)) {
+    return {dt, float32(-65504)};  // f16's lowest finite value
   } else if (dt->is_primitive(PrimitiveTypeID::f32)) {
     return {dt, std::numeric_limits<float32>::lowest()};
   } else if (dt->is_primitive(PrimitiveTypeID::f64)) {

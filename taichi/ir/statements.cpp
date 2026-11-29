@@ -442,6 +442,13 @@ std::unique_ptr<Stmt> OffloadedStmt::clone() const {
   return new_stmt;
 }
 
+void OffloadedStmt::replace_operand_with(Stmt *old_stmt, Stmt *new_stmt) {
+  Stmt::replace_operand_with(old_stmt, new_stmt);
+  if (end_stmt == old_stmt) {
+    end_stmt = new_stmt;
+  }
+}
+
 void OffloadedStmt::all_blocks_accept(IRVisitor *visitor,
                                       bool skip_mesh_prologue) {
   if (tls_prologue)

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <type_traits>
 
 #include <spirv/unified1/spirv.hpp>
 #include "taichi/util/lang_util.h"
@@ -289,6 +290,18 @@ class IRBuilder {
   // Make a new SSA value
   template <typename... Args>
   Value make_value(spv::Op op, const SType &out_type, Args &&...args) {
+    // Without Int8/Int16, 8- and 16-bit integers may only be converted, copied, loaded and stored
+    if (op != spv::OpUConvert && op != spv::OpSConvert &&
+        op != spv::OpFConvert && op != spv::OpCopyObject) {
+      check_small_int_use(op, out_type);
+      for_each(
+          [&](size_t, const auto &arg) {
+            if constexpr (std::is_same_v<std::decay_t<decltype(arg)>, Value>) {
+              check_small_int_use(op, arg.stype);
+            }
+          },
+          args...);
+    }
     Value val = new_value(out_type, ValueKind::kNormal);
     make_inst(op, out_type, val, std::forward<Args>(args)...);
     if (out_type.flag == TypeKind::kPtr) {
@@ -484,6 +497,10 @@ class IRBuilder {
   // Create a GLSL450 call
   template <typename... Args>
   Value call_glsl450(const SType &ret_type, uint32_t inst_id, Args &&...args) {
+    check_small_int_use(spv::OpExtInst, ret_type);
+    for_each([&](size_t, const Value &arg) {
+      check_small_int_use(spv::OpExtInst, arg.stype);
+    }, args...);
     Value val = new_value(ret_type, ValueKind::kNormal);
     ib_.begin(spv::OpExtInst)
         .add_seq(ret_type, val, ext_glsl450_, inst_id)
@@ -494,6 +511,9 @@ class IRBuilder {
 
   // Create a debugPrintf call
   void call_debugprintf(std::string formats, const std::vector<Value> &args) {
+    for (const auto &arg : args) {
+      check_small_int_use(spv::OpExtInst, arg.stype);
+    }
     Value format_str = debug_string(formats);
     Value val = new_value(t_void_, ValueKind::kNormal);
     ib_.begin(spv::OpExtInst)
@@ -584,11 +604,22 @@ class IRBuilder {
                          Value data,
                          std::function<Value(Value, Value)> op,
                          const DataType &dt);
+  // The 8- or 16-bit element of type dt that a 32-bit word holds at bit shift
+  Value word_element(Value word, Value shift, const DataType &dt);
+  // A compare-and-swap loop on the 32-bit word holding such an element, as Vulkan defines no narrower atomics
+  Value atomic_operation_in_word(Value word_ptr,
+                                 Value shift,
+                                 Value data,
+                                 std::function<Value(Value, Value)> op,
+                                 const DataType &dt);
   Value rand_u32(Value global_tmp_);
   Value rand_f32(Value global_tmp_);
   Value rand_i32(Value global_tmp_);
 
  private:
+  // Fails on an 8- or 16-bit integer type in op where the device lacks Int8 or Int16
+  // (VUID-VkShaderModuleCreateInfo-pCode-08740), as SPIR-V allows them only to be converted, copied, loaded, stored
+  void check_small_int_use(spv::Op op, const SType &type) const;
   Value get_const(const SType &dtype, const uint64_t *pvalue, bool cache);
   SType declare_primitive_type(DataType dt);
 

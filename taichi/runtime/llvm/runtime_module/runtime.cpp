@@ -191,6 +191,14 @@ i64 abs_i64(i64 a) {
   return a >= 0 ? a : -a;
 }
 
+u8 min_u8(u8 a, u8 b) {
+  return a < b ? a : b;
+}
+
+i8 min_i8(i8 a, i8 b) {
+  return a < b ? a : b;
+}
+
 u16 min_u16(u16 a, u16 b) {
   return a < b ? a : b;
 }
@@ -213,6 +221,14 @@ u64 min_u64(u64 a, u64 b) {
 
 i64 min_i64(i64 a, i64 b) {
   return a < b ? a : b;
+}
+
+u8 max_u8(u8 a, u8 b) {
+  return a > b ? a : b;
+}
+
+i8 max_i8(i8 a, i8 b) {
+  return a > b ? a : b;
 }
 
 u16 max_u16(u16 a, u16 b) {

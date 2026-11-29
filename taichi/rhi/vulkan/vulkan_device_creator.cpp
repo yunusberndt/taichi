@@ -577,6 +577,8 @@ void VulkanDeviceCreator::create_logical_device(bool manual_create) {
       enabled_extensions.push_back(ext.extensionName);
     } else if (name == VK_KHR_SHADER_ATOMIC_INT64_EXTENSION_NAME) {
       enabled_extensions.push_back(ext.extensionName);
+    } else if (name == VK_KHR_SHADER_SUBGROUP_EXTENDED_TYPES_EXTENSION_NAME) {
+      enabled_extensions.push_back(ext.extensionName);
     } else if (name == VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME) {
       enabled_extensions.push_back(ext.extensionName);
     } else if (name == VK_KHR_SPIRV_1_4_EXTENSION_NAME) {
@@ -676,6 +678,14 @@ void VulkanDeviceCreator::create_logical_device(bool manual_create) {
         VK_SUBGROUP_FEATURE_BALLOT_BIT) {
       caps.set(DeviceCapability::spirv_has_subgroup_ballot, true);
     }
+    if (subgroup_properties.supportedOperations &
+        VK_SUBGROUP_FEATURE_SHUFFLE_BIT) {
+      caps.set(DeviceCapability::spirv_has_subgroup_shuffle, true);
+    }
+    if (subgroup_properties.supportedOperations &
+        VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT) {
+      caps.set(DeviceCapability::spirv_has_subgroup_shuffle_relative, true);
+    }
   }
 
   create_info.pEnabledFeatures = nullptr;
@@ -702,6 +712,13 @@ void VulkanDeviceCreator::create_logical_device(bool manual_create) {
   VkPhysicalDevice16BitStorageFeatures shader_16bit_storage_feature{};
   shader_16bit_storage_feature.sType =
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES;
+  VkPhysicalDeviceShaderAtomicInt64Features shader_atomic_int64_feature{};
+  shader_atomic_int64_feature.sType =
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_INT64_FEATURES;
+  VkPhysicalDeviceShaderSubgroupExtendedTypesFeatures
+      shader_subgroup_extended_types_feature{};
+  shader_subgroup_extended_types_feature.sType =
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_EXTENDED_TYPES_FEATURES;
 
   VkPhysicalDeviceBufferDeviceAddressFeaturesKHR
       buffer_device_address_feature{};
@@ -723,6 +740,23 @@ void VulkanDeviceCreator::create_logical_device(bool manual_create) {
   VkPhysicalDeviceFloat16Int8FeaturesKHR shader_f16_i8_enable{};
   shader_f16_i8_enable.sType =
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FLOAT16_INT8_FEATURES_KHR;
+
+  VkPhysicalDeviceShaderAtomicInt64Features shader_atomic_int64_enable{};
+  shader_atomic_int64_enable.sType =
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_INT64_FEATURES;
+
+  VkPhysicalDeviceShaderAtomicFloatFeaturesEXT shader_atomic_float_enable{};
+  shader_atomic_float_enable.sType =
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT;
+
+  VkPhysicalDeviceShaderAtomicFloat2FeaturesEXT shader_atomic_float_2_enable{};
+  shader_atomic_float_2_enable.sType =
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_2_FEATURES_EXT;
+
+  VkPhysicalDeviceShaderSubgroupExtendedTypesFeatures
+      shader_subgroup_extended_types_enable{};
+  shader_subgroup_extended_types_enable.sType =
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_EXTENDED_TYPES_FEATURES;
   // END PATCH
 
   if (ti_device_->vk_caps().physical_device_features2) {
@@ -756,15 +790,19 @@ void VulkanDeviceCreator::create_logical_device(bool manual_create) {
       vkGetPhysicalDeviceFeatures2KHR(physical_device_, &features2);
       if (shader_atomic_float_feature.shaderBufferFloat32AtomicAdd) {
         caps.set(DeviceCapability::spirv_has_atomic_float_add, true);
+        shader_atomic_float_enable.shaderBufferFloat32AtomicAdd = VK_TRUE;
       }
       if (shader_atomic_float_feature.shaderBufferFloat64AtomicAdd) {
         caps.set(DeviceCapability::spirv_has_atomic_float64_add, true);
+        shader_atomic_float_enable.shaderBufferFloat64AtomicAdd = VK_TRUE;
       }
       if (shader_atomic_float_feature.shaderBufferFloat32Atomics) {
         caps.set(DeviceCapability::spirv_has_atomic_float, true);
+        shader_atomic_float_enable.shaderBufferFloat32Atomics = VK_TRUE;
       }
       if (shader_atomic_float_feature.shaderBufferFloat64Atomics) {
         caps.set(DeviceCapability::spirv_has_atomic_float64, true);
+        shader_atomic_float_enable.shaderBufferFloat64Atomics = VK_TRUE;
       }
     }
 
@@ -773,19 +811,51 @@ void VulkanDeviceCreator::create_logical_device(bool manual_create) {
       features2.pNext = &shader_atomic_float_2_feature;
       vkGetPhysicalDeviceFeatures2KHR(physical_device_, &features2);
       if (shader_atomic_float_2_feature.shaderBufferFloat16AtomicAdd) {
-        caps.set(DeviceCapability::spirv_has_atomic_float_add, true);
+        caps.set(DeviceCapability::spirv_has_atomic_float16_add, true);
+        shader_atomic_float_2_enable.shaderBufferFloat16AtomicAdd = VK_TRUE;
       }
       if (shader_atomic_float_2_feature.shaderBufferFloat16AtomicMinMax) {
         caps.set(DeviceCapability::spirv_has_atomic_float16_minmax, true);
+        shader_atomic_float_2_enable.shaderBufferFloat16AtomicMinMax = VK_TRUE;
       }
       if (shader_atomic_float_2_feature.shaderBufferFloat16Atomics) {
         caps.set(DeviceCapability::spirv_has_atomic_float16, true);
+        shader_atomic_float_2_enable.shaderBufferFloat16Atomics = VK_TRUE;
       }
       if (shader_atomic_float_2_feature.shaderBufferFloat32AtomicMinMax) {
         caps.set(DeviceCapability::spirv_has_atomic_float_minmax, true);
+        shader_atomic_float_2_enable.shaderBufferFloat32AtomicMinMax = VK_TRUE;
       }
       if (shader_atomic_float_2_feature.shaderBufferFloat64AtomicMinMax) {
         caps.set(DeviceCapability::spirv_has_atomic_float64_minmax, true);
+        shader_atomic_float_2_enable.shaderBufferFloat64AtomicMinMax = VK_TRUE;
+      }
+    }
+
+    // Atomic int64: core in Vulkan 1.2, otherwise the KHR extension
+    if (CHECK_VERSION(1, 2) ||
+        CHECK_EXTENSION(VK_KHR_SHADER_ATOMIC_INT64_EXTENSION_NAME)) {
+      features2.pNext = &shader_atomic_int64_feature;
+      vkGetPhysicalDeviceFeatures2KHR(physical_device_, &features2);
+      if (shader_atomic_int64_feature.shaderBufferInt64Atomics) {
+        caps.set(DeviceCapability::spirv_has_atomic_int64, true);
+        shader_atomic_int64_enable.shaderBufferInt64Atomics = VK_TRUE;
+      }
+      if (shader_atomic_int64_feature.shaderSharedInt64Atomics) {
+        caps.set(DeviceCapability::spirv_has_shared_atomic_int64, true);
+        shader_atomic_int64_enable.shaderSharedInt64Atomics = VK_TRUE;
+      }
+    }
+
+    // Subgroup extended types: core in Vulkan 1.2, otherwise the KHR extension
+    if (CHECK_VERSION(1, 2) ||
+        CHECK_EXTENSION(VK_KHR_SHADER_SUBGROUP_EXTENDED_TYPES_EXTENSION_NAME)) {
+      features2.pNext = &shader_subgroup_extended_types_feature;
+      vkGetPhysicalDeviceFeatures2KHR(physical_device_, &features2);
+      if (shader_subgroup_extended_types_feature.shaderSubgroupExtendedTypes) {
+        caps.set(DeviceCapability::spirv_has_subgroup_extended_types, true);
+        shader_subgroup_extended_types_enable.shaderSubgroupExtendedTypes =
+            VK_TRUE;
       }
     }
 
@@ -821,13 +891,24 @@ void VulkanDeviceCreator::create_logical_device(bool manual_create) {
       shader_8bit_storage_enable.storagePushConstant8 =
           shader_8bit_storage_feature.storagePushConstant8 ? VK_TRUE : VK_FALSE;
 
-      // 8-bit storage present?
-      const bool has_8bit_storage =
-          (shader_8bit_storage_feature.storageBuffer8BitAccess == VK_TRUE) ||
-          (shader_8bit_storage_feature.uniformAndStorageBuffer8BitAccess ==
-           VK_TRUE) ||
-          (shader_8bit_storage_feature.storagePushConstant8 == VK_TRUE);
-      if (has_8bit_storage) {
+      // Each 8-bit storage capability only where its own feature is present, as for 16-bit
+      if (shader_8bit_storage_feature.storageBuffer8BitAccess == VK_TRUE) {
+        caps.set(DeviceCapability::spirv_has_storage_buffer_8bit_access, true);
+      }
+      // UniformAndStorageBuffer8BitAccess implicitly declares StorageBuffer8BitAccess, so it needs both features
+      if (shader_8bit_storage_feature.uniformAndStorageBuffer8BitAccess ==
+              VK_TRUE &&
+          shader_8bit_storage_feature.storageBuffer8BitAccess == VK_TRUE) {
+        caps.set(
+            DeviceCapability::spirv_has_uniform_and_storage_buffer_8bit_access,
+            true);
+      }
+      if (shader_8bit_storage_feature.storagePushConstant8 == VK_TRUE) {
+        caps.set(DeviceCapability::spirv_has_storage_push_constant_8, true);
+      }
+
+      // 8-bit types without Int8 only where Taichi can use them: in storage buffers (push constants it never uses)
+      if (shader_8bit_storage_feature.storageBuffer8BitAccess == VK_TRUE) {
         caps.set(DeviceCapability::spirv_has_8bit_storage, true);
       }
     }
@@ -855,8 +936,10 @@ void VulkanDeviceCreator::create_logical_device(bool manual_create) {
       if (shader_16bit_storage_feature.storageBuffer16BitAccess == VK_TRUE) {
         caps.set(DeviceCapability::spirv_has_storage_buffer_16bit_access, true);
       }
+      // UniformAndStorageBuffer16BitAccess implicitly declares StorageBuffer16BitAccess, so it needs both features
       if (shader_16bit_storage_feature.uniformAndStorageBuffer16BitAccess ==
-          VK_TRUE) {
+              VK_TRUE &&
+          shader_16bit_storage_feature.storageBuffer16BitAccess == VK_TRUE) {
         caps.set(
             DeviceCapability::spirv_has_uniform_and_storage_buffer_16bit_access,
             true);
@@ -868,15 +951,9 @@ void VulkanDeviceCreator::create_logical_device(bool manual_create) {
         caps.set(DeviceCapability::spirv_has_storage_input_output_16, true);
       }
 
-      const bool has_16bit_storage =
-          (shader_16bit_storage_feature.storageBuffer16BitAccess == VK_TRUE) ||
-          (shader_16bit_storage_feature.uniformAndStorageBuffer16BitAccess ==
-           VK_TRUE) ||
-          (shader_16bit_storage_feature.storagePushConstant16 == VK_TRUE) ||
-          (shader_16bit_storage_feature.storageInputOutput16 == VK_TRUE);
-      if (has_16bit_storage) {
-        // Tell Taichi it's OK to use 16-bit *types* (storage), even if
-        // shaderInt16 arithmetic is not supported.
+      // 16-bit integer types without Int16 only where Taichi can use them: in storage buffers, not in push
+      // constants or shader inputs and outputs, which it never uses
+      if (shader_16bit_storage_feature.storageBuffer16BitAccess == VK_TRUE) {
         caps.set(DeviceCapability::spirv_has_16bit_storage, true);
       }
     }
@@ -957,6 +1034,31 @@ void VulkanDeviceCreator::create_logical_device(bool manual_create) {
       shader_16bit_storage_enable.storageInputOutput16) {
     append2(
         reinterpret_cast<VkBaseOutStructure *>(&shader_16bit_storage_enable));
+  }
+  if (shader_atomic_int64_enable.shaderBufferInt64Atomics ||
+      shader_atomic_int64_enable.shaderSharedInt64Atomics) {
+    append2(
+        reinterpret_cast<VkBaseOutStructure *>(&shader_atomic_int64_enable));
+  }
+  // The shaders declare the float atomic capabilities these features grant (VUID-VkShaderModuleCreateInfo-pCode-08740)
+  if (shader_atomic_float_enable.shaderBufferFloat32AtomicAdd ||
+      shader_atomic_float_enable.shaderBufferFloat64AtomicAdd ||
+      shader_atomic_float_enable.shaderBufferFloat32Atomics ||
+      shader_atomic_float_enable.shaderBufferFloat64Atomics) {
+    append2(
+        reinterpret_cast<VkBaseOutStructure *>(&shader_atomic_float_enable));
+  }
+  if (shader_atomic_float_2_enable.shaderBufferFloat16AtomicAdd ||
+      shader_atomic_float_2_enable.shaderBufferFloat16AtomicMinMax ||
+      shader_atomic_float_2_enable.shaderBufferFloat16Atomics ||
+      shader_atomic_float_2_enable.shaderBufferFloat32AtomicMinMax ||
+      shader_atomic_float_2_enable.shaderBufferFloat64AtomicMinMax) {
+    append2(
+        reinterpret_cast<VkBaseOutStructure *>(&shader_atomic_float_2_enable));
+  }
+  if (shader_subgroup_extended_types_enable.shaderSubgroupExtendedTypes) {
+    append2(reinterpret_cast<VkBaseOutStructure *>(
+        &shader_subgroup_extended_types_enable));
   }
 
   // Append features2_enable to the TAIL of whatever is already in

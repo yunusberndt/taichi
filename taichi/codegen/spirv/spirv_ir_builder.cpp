@@ -38,6 +38,12 @@ void IRBuilder::init_header() {
         .commit(&header_);
   }
 
+  if (caps_->get(cap::spirv_has_atomic_float16_add)) {
+    ib_.begin(spv::OpCapability)
+        .add(spv::CapabilityAtomicFloat16AddEXT)
+        .commit(&header_);
+  }
+
   if (caps_->get(cap::spirv_has_atomic_float_minmax)) {
     ib_.begin(spv::OpCapability)
         .add(spv::CapabilityAtomicFloat32MinMaxEXT)
@@ -64,6 +70,44 @@ void IRBuilder::init_header() {
   if (caps_->get(cap::spirv_has_int64)) {
     ib_.begin(spv::OpCapability).add(spv::CapabilityInt64).commit(&header_);
   }
+  // Subgroup operations; the device guarantees them in compute shaders (subgroupSupportedStages)
+  if (caps_->get(cap::spirv_has_subgroup_basic)) {
+    ib_.begin(spv::OpCapability)
+        .add(spv::CapabilityGroupNonUniform)
+        .commit(&header_);
+  }
+  if (caps_->get(cap::spirv_has_subgroup_arithmetic)) {
+    ib_.begin(spv::OpCapability)
+        .add(spv::CapabilityGroupNonUniformArithmetic)
+        .commit(&header_);
+  }
+  if (caps_->get(cap::spirv_has_subgroup_vote)) {
+    ib_.begin(spv::OpCapability)
+        .add(spv::CapabilityGroupNonUniformVote)
+        .commit(&header_);
+  }
+  if (caps_->get(cap::spirv_has_subgroup_ballot)) {
+    ib_.begin(spv::OpCapability)
+        .add(spv::CapabilityGroupNonUniformBallot)
+        .commit(&header_);
+  }
+  if (caps_->get(cap::spirv_has_subgroup_shuffle)) {
+    ib_.begin(spv::OpCapability)
+        .add(spv::CapabilityGroupNonUniformShuffle)
+        .commit(&header_);
+  }
+  if (caps_->get(cap::spirv_has_subgroup_shuffle_relative)) {
+    ib_.begin(spv::OpCapability)
+        .add(spv::CapabilityGroupNonUniformShuffleRelative)
+        .commit(&header_);
+  }
+  // The header precedes the code, so 64-bit atomics and swaps are declared whenever the device can run them
+  if (caps_->get(cap::spirv_has_atomic_int64) ||
+      caps_->get(cap::spirv_has_shared_atomic_int64)) {
+    ib_.begin(spv::OpCapability)
+        .add(spv::CapabilityInt64Atomics)
+        .commit(&header_);
+  }
   if (caps_->get(cap::spirv_has_float16)) {
     ib_.begin(spv::OpCapability).add(spv::CapabilityFloat16).commit(&header_);
   }
@@ -76,54 +120,60 @@ void IRBuilder::init_header() {
         .commit(&header_);
   }
 
-  ib_.begin(spv::OpExtension)
-      .add("SPV_KHR_storage_buffer_storage_class")
-      .commit(&header_);
-
-  // === BEGIN: 8/16-bit storage support (emit only when device supports it) ===
-  if (caps_->get(cap::spirv_has_8bit_storage)) {
-    // ib_.begin(spv::OpExtension).add("SPV_KHR_8bit_storage").commit(&header_);
-    // Pick only the storage caps your device has; these two are the common
-    // ones:
+  // 8- and 16-bit storage, each capability only where the device has its feature
+  if (caps_->get(cap::spirv_has_storage_buffer_8bit_access)) {
     ib_.begin(spv::OpCapability)
         .add(spv::CapabilityStorageBuffer8BitAccess)
         .commit(&header_);
+  }
+  if (caps_->get(cap::spirv_has_uniform_and_storage_buffer_8bit_access)) {
     ib_.begin(spv::OpCapability)
         .add(spv::CapabilityUniformAndStorageBuffer8BitAccess)
         .commit(&header_);
+  }
+  if (caps_->get(cap::spirv_has_storage_push_constant_8)) {
     ib_.begin(spv::OpCapability)
         .add(spv::CapabilityStoragePushConstant8)
         .commit(&header_);
   }
-
-  if (caps_->get(cap::spirv_has_16bit_storage)) {
-    ib_.begin(spv::OpExtension).add("SPV_KHR_16bit_storage").commit(&header_);
-
-    // Only enable specific 16-bit storage capabilities that are supported
-    // This fixes AMD GPU compatibility issues where not all 16-bit features are
-    // supported
-    if (caps_->get(cap::spirv_has_storage_buffer_16bit_access)) {
-      ib_.begin(spv::OpCapability)
-          .add(spv::CapabilityStorageBuffer16BitAccess)
-          .commit(&header_);
-    }
-    if (caps_->get(cap::spirv_has_uniform_and_storage_buffer_16bit_access)) {
-      ib_.begin(spv::OpCapability)
-          .add(spv::CapabilityUniformAndStorageBuffer16BitAccess)
-          .commit(&header_);
-    }
-    if (caps_->get(cap::spirv_has_storage_push_constant_16)) {
-      ib_.begin(spv::OpCapability)
-          .add(spv::CapabilityStoragePushConstant16)
-          .commit(&header_);
-    }
-    if (caps_->get(cap::spirv_has_storage_input_output_16)) {
-      ib_.begin(spv::OpCapability)
-          .add(spv::CapabilityStorageInputOutput16)
-          .commit(&header_);
-    }
+  if (caps_->get(cap::spirv_has_storage_buffer_16bit_access)) {
+    ib_.begin(spv::OpCapability)
+        .add(spv::CapabilityStorageBuffer16BitAccess)
+        .commit(&header_);
   }
-  // === END: 8/16-bit storage support ===
+  if (caps_->get(cap::spirv_has_uniform_and_storage_buffer_16bit_access)) {
+    ib_.begin(spv::OpCapability)
+        .add(spv::CapabilityUniformAndStorageBuffer16BitAccess)
+        .commit(&header_);
+  }
+  if (caps_->get(cap::spirv_has_storage_push_constant_16)) {
+    ib_.begin(spv::OpCapability)
+        .add(spv::CapabilityStoragePushConstant16)
+        .commit(&header_);
+  }
+  if (caps_->get(cap::spirv_has_storage_input_output_16)) {
+    ib_.begin(spv::OpCapability)
+        .add(spv::CapabilityStorageInputOutput16)
+        .commit(&header_);
+  }
+
+  // Every OpCapability precedes every OpExtension (SPIR-V 2.4, Logical Layout of a Module)
+  ib_.begin(spv::OpExtension)
+      .add("SPV_KHR_storage_buffer_storage_class")
+      .commit(&header_);
+
+  // The 8- and 16-bit storage capabilities are core from SPIR-V 1.5 and 1.3
+  if ((caps_->get(cap::spirv_has_storage_buffer_8bit_access) ||
+       caps_->get(cap::spirv_has_storage_push_constant_8)) &&
+      caps_->get(cap::spirv_version) < 0x10500) {
+    ib_.begin(spv::OpExtension).add("SPV_KHR_8bit_storage").commit(&header_);
+  }
+  if ((caps_->get(cap::spirv_has_storage_buffer_16bit_access) ||
+       caps_->get(cap::spirv_has_storage_push_constant_16) ||
+       caps_->get(cap::spirv_has_storage_input_output_16)) &&
+      caps_->get(cap::spirv_version) < 0x10300) {
+    ib_.begin(spv::OpExtension).add("SPV_KHR_16bit_storage").commit(&header_);
+  }
 
   if (caps_->get(cap::spirv_has_no_integer_wrap_decoration)) {
     ib_.begin(spv::OpExtension)
@@ -146,6 +196,12 @@ void IRBuilder::init_header() {
   if (caps_->get(cap::spirv_has_atomic_float_add)) {
     ib_.begin(spv::OpExtension)
         .add("SPV_EXT_shader_atomic_float_add")
+        .commit(&header_);
+  }
+
+  if (caps_->get(cap::spirv_has_atomic_float16_add)) {
+    ib_.begin(spv::OpExtension)
+        .add("SPV_EXT_shader_atomic_float16_add")
         .commit(&header_);
   }
 
@@ -280,6 +336,7 @@ Value IRBuilder::debug_string(std::string s) {
 }
 
 PhiValue IRBuilder::make_phi(const SType &out_type, uint32_t num_incoming) {
+  check_small_int_use(spv::OpPhi, out_type);
   Value val = new_value(out_type, ValueKind::kNormal);
   ib_.begin(spv::OpPhi).add_seq(out_type, val);
   for (uint32_t i = 0; i < 2 * num_incoming; ++i) {
@@ -795,6 +852,17 @@ Value IRBuilder::buffer_argument(const SType &value_type,
     storage_class = spv::StorageClassStorageBuffer;
   }
 
+  // 8- and 16-bit elements in a storage buffer need its feature (VUID-RuntimeSpirv-storageBuffer8BitAccess-06328,
+  // -storageBuffer16BitAccess-06331, which covers f16 too)
+  const bool is_8 = value_type.id == t_int8_.id || value_type.id == t_uint8_.id;
+  const bool is_16 = value_type.id == t_int16_.id ||
+                     value_type.id == t_uint16_.id || value_type.id == t_fp16_.id;
+  TI_ERROR_IF(
+      (is_8 && !caps_->get(cap::spirv_has_storage_buffer_8bit_access)) ||
+          (is_16 && !caps_->get(cap::spirv_has_storage_buffer_16bit_access)),
+      "{} in a storage buffer needs the device's {}, which it lacks",
+      value_type.dt.to_string(),
+      is_8 ? "storageBuffer8BitAccess" : "storageBuffer16BitAccess");
   SType sarr_type = get_struct_array_type(value_type, 0);
 
   auto typed_name = name + "_" + value_type.dt.to_string();
@@ -1301,6 +1369,10 @@ Value IRBuilder::cast(const SType &dst_type, Value value) {
 }
 
 Value IRBuilder::alloca_variable(const SType &type) {
+  SType element;  // of an array, which is what a local tensor is
+  element.id = type.element_type_id;
+  check_small_int_use(spv::OpVariable, type);
+  check_small_int_use(spv::OpVariable, element);
   SType ptr_type = get_pointer_type(type, spv::StorageClassFunction);
   Value ret = new_value(ptr_type, ValueKind::kVariablePtr);
   ib_.begin(spv::OpVariable)
@@ -1310,6 +1382,9 @@ Value IRBuilder::alloca_variable(const SType &type) {
 }
 
 Value IRBuilder::alloca_workgroup_array(const SType &arr_type) {
+  SType element;
+  element.id = arr_type.element_type_id;
+  check_small_int_use(spv::OpVariable, element);
   SType ptr_type = get_pointer_type(arr_type, spv::StorageClassWorkgroup);
   Value ret = new_value(ptr_type, ValueKind::kVariablePtr);
   ib_.begin(spv::OpVariable)
@@ -1391,14 +1466,14 @@ Value IRBuilder::float_atomic(AtomicOpType op_type,
     return atomic_operation(
         addr_ptr, data,
         [&](Value lhs, Value rhs) {
-          return call_glsl450(t_fp32_, /*FMin*/ 37, lhs, rhs);
+          return call_glsl450(lhs.stype, /*FMin*/ 37, lhs, rhs);
         },
         dt);
   } else if (op_type == AtomicOpType::max) {
     return atomic_operation(
         addr_ptr, data,
         [&](Value lhs, Value rhs) {
-          return call_glsl450(t_fp32_, /*FMax*/ 40, lhs, rhs);
+          return call_glsl450(lhs.stype, /*FMax*/ 40, lhs, rhs);
         },
         dt);
   } else {
@@ -1445,9 +1520,14 @@ Value IRBuilder::atomic_operation(Value addr_ptr,
     // int old = addr_ptr[0];
     Value old_val = load_variable(addr_ptr, res_type);
     // int new = dataTypeBitsToInt(atomic_op(intBitsToDataType(old), data));
-    Value old_data_value = make_value(spv::OpBitcast, out_type, old_val);
+    // An unsigned element is already its own bits, and OpBitcast must change the type
+    Value old_data_value = out_type.id == res_type.id
+                               ? old_val
+                               : make_value(spv::OpBitcast, out_type, old_val);
     Value new_data_value = op(old_data_value, data);
-    Value new_val = make_value(spv::OpBitcast, res_type, new_data_value);
+    Value new_val = out_type.id == res_type.id
+                        ? new_data_value
+                        : make_value(spv::OpBitcast, res_type, new_data_value);
     // int loaded = atomicCompSwap(vals[0], old, new);
     /*
     * Don't need this part, theoretically
@@ -1482,8 +1562,103 @@ Value IRBuilder::atomic_operation(Value addr_ptr,
   }
   start_label(exit);
 
-  return make_value(spv::OpBitcast, out_type,
-                    load_variable(ret_val_int, res_type));
+  Value old_bits = load_variable(ret_val_int, res_type);
+  return out_type.id == res_type.id
+             ? old_bits
+             : make_value(spv::OpBitcast, out_type, old_bits);
+}
+
+Value IRBuilder::word_element(Value word, Value shift, const DataType &dt) {
+  Value width = uint_immediate_number(t_uint32_, data_type_bits(dt));
+  if (is_real(dt)) {
+    // f16 passes through u16 here, which needs 16-bit integer arithmetic
+    TI_ERROR_IF(!caps_->get(cap::spirv_has_int16),
+                "f16 atomics and packed f16 shared arrays need the device's "
+                "shaderInt16, which it lacks");
+    Value bits = make_value(spv::OpBitFieldUExtract, t_uint32_, word, shift, width);
+    return make_value(spv::OpBitcast, get_primitive_type(dt),
+                      make_value(spv::OpUConvert, t_uint16_, bits));
+  }
+  if (is_signed(dt)) {
+    Value bits =
+        make_value(spv::OpBitFieldSExtract, t_int32_,
+                   make_value(spv::OpBitcast, t_int32_, word), shift, width);
+    return make_value(spv::OpSConvert, get_primitive_type(dt), bits);
+  }
+  Value bits = make_value(spv::OpBitFieldUExtract, t_uint32_, word, shift, width);
+  return make_value(spv::OpUConvert, get_primitive_type(dt), bits);
+}
+
+Value IRBuilder::atomic_operation_in_word(Value word_ptr,
+                                          Value shift,
+                                          Value data,
+                                          std::function<Value(Value, Value)> op,
+                                          const DataType &dt) {
+  TI_ASSERT(data.stype.id == get_primitive_type(dt).id);
+  // Integers take the op in 32 bits, extended by their sign so min and max compare right; f16 in its own type
+  SType op_type = is_real(dt) ? data.stype : is_signed(dt) ? t_int32_ : t_uint32_;
+  spv::Op widen = is_real(dt) ? spv::OpNop : is_signed(dt) ? spv::OpSConvert : spv::OpUConvert;
+  Value operand = is_real(dt) ? data : make_value(widen, op_type, data);
+  Value mask = make_value(
+      spv::OpShiftLeftLogical, t_uint32_,
+      uint_immediate_number(t_uint32_, (uint64_t(1) << data_type_bits(dt)) - 1),
+      shift);
+  Value keep = make_value(spv::OpNot, t_uint32_, mask);
+  Value ret_val_int = alloca_variable(t_uint32_);
+
+  // do-while, as in atomic_operation
+  Label head = new_label();
+  Label body = new_label();
+  Label branch_true = new_label();
+  Label branch_false = new_label();
+  Label merge = new_label();
+  Label exit = new_label();
+
+  make_inst(spv::OpBranch, head);
+  start_label(head);
+  make_inst(spv::OpLoopMerge, branch_true, merge, 0);
+  make_inst(spv::OpBranch, body);
+  make_inst(spv::OpLabel, body);
+  {
+    Value old_word = load_variable(word_ptr, t_uint32_);
+    Value element = word_element(old_word, shift, dt);
+    Value result =
+        op(is_real(dt) ? element : make_value(widen, op_type, element), operand);
+    // the result's bits in the element's place; the mask also wraps it to the element's width
+    Value result_bits =
+        is_real(dt) ? make_value(spv::OpUConvert, t_uint32_,
+                                 make_value(spv::OpBitcast, t_uint16_, result))
+        : is_signed(dt) ? make_value(spv::OpBitcast, t_uint32_, result)
+                        : result;
+    Value new_word = make_value(
+        spv::OpBitwiseOr, t_uint32_,
+        make_value(spv::OpBitwiseAnd, t_uint32_, old_word, keep),
+        make_value(spv::OpBitwiseAnd, t_uint32_,
+                   make_value(spv::OpShiftLeftLogical, t_uint32_, result_bits,
+                              shift),
+                   mask));
+    Value loaded = make_value(
+        spv::OpAtomicCompareExchange, t_uint32_, word_ptr,
+        /*scope=*/const_i32_one_, /*semantics if equal=*/const_i32_zero_,
+        /*semantics if unequal=*/const_i32_zero_, new_word, old_word);
+    Value ok = make_value(spv::OpIEqual, t_bool_, loaded, old_word);
+    store_variable(ret_val_int, loaded);
+    make_inst(spv::OpSelectionMerge, branch_false, 0);
+    make_inst(spv::OpBranchConditional, ok, branch_true, branch_false);
+    {
+      make_inst(spv::OpLabel, branch_true);
+      make_inst(spv::OpBranch, exit);
+    }
+    {
+      make_inst(spv::OpLabel, branch_false);
+      make_inst(spv::OpBranch, merge);
+    }
+    make_inst(spv::OpLabel, merge);
+    make_inst(spv::OpBranch, head);
+  }
+  start_label(exit);
+
+  return word_element(load_variable(ret_val_int, t_uint32_), shift, dt);
 }
 
 Value IRBuilder::rand_u32(Value global_tmp_) {
@@ -1536,9 +1711,24 @@ Value IRBuilder::rand_i32(Value global_tmp_) {
   return val;
 }
 
+void IRBuilder::check_small_int_use(spv::Op op, const SType &type) const {
+  const bool is_8 = type.id != 0 && (type.id == t_int8_.id || type.id == t_uint8_.id);
+  const bool is_16 = type.id != 0 && (type.id == t_int16_.id || type.id == t_uint16_.id);
+  TI_ERROR_IF((is_8 && !caps_->get(cap::spirv_has_int8)) ||
+                  (is_16 && !caps_->get(cap::spirv_has_int16)),
+              "{} in SPIR-V opcode {}: arithmetic, constants and local variables of 8- or 16-bit integers need "
+              "the device's shaderInt{}, which it lacks",
+              type.id == t_int8_.id    ? "i8"
+              : type.id == t_uint8_.id ? "u8"
+              : type.id == t_int16_.id ? "i16"
+                                       : "u16",
+              int(op), is_8 ? 8 : 16);
+}
+
 Value IRBuilder::get_const(const SType &dtype,
                            const uint64_t *pvalue,
                            bool cache) {
+  check_small_int_use(spv::OpConstant, dtype);
   auto key = std::make_pair(dtype.id, pvalue[0]);
   if (cache) {
     auto it = const_tbl_.find(key);

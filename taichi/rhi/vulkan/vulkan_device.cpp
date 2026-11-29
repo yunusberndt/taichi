@@ -1594,6 +1594,19 @@ void VulkanDevice::init_vulkan_structs(Params &params) {
              "Failed to allocate initial descriptor pool");
 
   vkGetPhysicalDeviceProperties(physical_device_, &vk_device_properties_);
+
+  // Timestamps restart at 2^timestampValidBits (every 95 min on the HD 630), so
+  // profiler durations are taken modulo that and stay right across a restart
+  uint32_t family_count = 0;
+  vkGetPhysicalDeviceQueueFamilyProperties(physical_device_, &family_count,
+                                           nullptr);
+  std::vector<VkQueueFamilyProperties> families(family_count);
+  vkGetPhysicalDeviceQueueFamilyProperties(physical_device_, &family_count,
+                                           families.data());
+  uint32_t valid_bits =
+      families[compute_queue_family_index_].timestampValidBits;
+  timestamp_mask_ =
+      valid_bits >= 64 ? ~uint64_t(0) : (uint64_t(1) << valid_bits) - 1;
 }
 
 VulkanDevice::~VulkanDevice() {
@@ -1942,8 +1955,8 @@ void VulkanDevice::profiler_sync() {
     vkGetQueryPoolResults(vk_device(), query_pool, 0, 2, sizeof(uint64_t) * 2,
                           &t, sizeof(uint64_t),
                           VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
-    duration_ms = (t[1] - t[0]) * vk_device_properties_.limits.timestampPeriod /
-                  1000000.0;
+    duration_ms = static_cast<double>((t[1] - t[0]) & timestamp_mask_) *
+                  vk_device_properties_.limits.timestampPeriod / 1000000.0;
     sampled_records_.push_back(std::make_pair(kernel_name, duration_ms));
   }
   samplers_.clear();

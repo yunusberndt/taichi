@@ -680,6 +680,8 @@ void TaskCodeGenLLVM::visit(BinaryOpStmt *stmt) {
       llvm_val[stmt] =
           builder->CreateMaxNum(llvm_val[stmt->lhs], llvm_val[stmt->rhs]);
     }
+    BINARYOP_MAX(u8)
+    BINARYOP_MAX(i8)
     BINARYOP_MAX(u16)
     BINARYOP_MAX(i16)
     BINARYOP_MAX(u32)
@@ -689,7 +691,9 @@ void TaskCodeGenLLVM::visit(BinaryOpStmt *stmt) {
     else {
       if (auto tensor_ty = ret_type->cast<TensorType>()) {
         auto elt_ty = tensor_ty->get_element_type();
-        TI_ASSERT(elt_ty->is_primitive(PrimitiveTypeID::u16) ||
+        TI_ASSERT(elt_ty->is_primitive(PrimitiveTypeID::u8) ||
+                  elt_ty->is_primitive(PrimitiveTypeID::i8) ||
+                  elt_ty->is_primitive(PrimitiveTypeID::u16) ||
                   elt_ty->is_primitive(PrimitiveTypeID::i16) ||
                   elt_ty->is_primitive(PrimitiveTypeID::u32) ||
                   elt_ty->is_primitive(PrimitiveTypeID::i32) ||
@@ -717,6 +721,8 @@ void TaskCodeGenLLVM::visit(BinaryOpStmt *stmt) {
       llvm_val[stmt] =
           builder->CreateMinNum(llvm_val[stmt->lhs], llvm_val[stmt->rhs]);
     }
+    BINARYOP_MIN(u8)
+    BINARYOP_MIN(i8)
     BINARYOP_MIN(u16)
     BINARYOP_MIN(i16)
     BINARYOP_MIN(u32)
@@ -726,7 +732,9 @@ void TaskCodeGenLLVM::visit(BinaryOpStmt *stmt) {
     else {
       if (auto tensor_ty = ret_type->cast<TensorType>()) {
         auto elt_ty = tensor_ty->get_element_type();
-        TI_ASSERT(elt_ty->is_primitive(PrimitiveTypeID::u16) ||
+        TI_ASSERT(elt_ty->is_primitive(PrimitiveTypeID::u8) ||
+                  elt_ty->is_primitive(PrimitiveTypeID::i8) ||
+                  elt_ty->is_primitive(PrimitiveTypeID::u16) ||
                   elt_ty->is_primitive(PrimitiveTypeID::i16) ||
                   elt_ty->is_primitive(PrimitiveTypeID::u32) ||
                   elt_ty->is_primitive(PrimitiveTypeID::i32) ||

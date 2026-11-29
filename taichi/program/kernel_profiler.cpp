@@ -1,6 +1,7 @@
 #include "kernel_profiler.h"
 
-#include "taichi/system/timer.h"
+#include <chrono>
+
 #include "taichi/rhi/cuda/cuda_driver.h"
 #include "taichi/rhi/cuda/cuda_profiler.h"
 #include "taichi/system/timeline.h"
@@ -87,7 +88,8 @@ void KernelProfilerBase::insert_record(const std::string &kernel_name,
 }
 
 namespace {
-// A simple profiler that uses Time::get_time()
+// A simple profiler on the monotonic clock: nanoseconds on Linux, Windows' 100 ns counter, no truncation to us
+// and no rounding through seconds since 1970 in a double, as Time::get_time() has
 class DefaultProfiler : public KernelProfilerBase {
  public:
   void sync() override {
@@ -104,13 +106,14 @@ class DefaultProfiler : public KernelProfilerBase {
   }
 
   void start(const std::string &kernel_name) override {
-    start_t_ = Time::get_time();
+    start_t_ = std::chrono::steady_clock::now();
     event_name_ = kernel_name;
   }
 
   void stop() override {
-    auto t = Time::get_time() - start_t_;
-    auto ms = t * 1000.0;
+    auto ms = std::chrono::duration<double, std::milli>(
+                  std::chrono::steady_clock::now() - start_t_)
+                  .count();
     // trace record
     KernelProfileTracedRecord record;
     record.name = event_name_;
@@ -131,7 +134,7 @@ class DefaultProfiler : public KernelProfilerBase {
   }
 
  private:
-  double start_t_;
+  std::chrono::steady_clock::time_point start_t_;
   std::string event_name_;
 };
 

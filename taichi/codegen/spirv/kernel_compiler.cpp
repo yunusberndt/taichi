@@ -18,7 +18,7 @@ KernelCompiler::IRNodePtr KernelCompiler::compile(
                                 kernel_def.autodiff_mode,
                                 /*ad_use_stack=*/false, compile_config.print_ir,
                                 /*lower_global_access=*/true,
-                                /*make_thread_local=*/false);
+                                compile_config.make_thread_local);
   return ir;
 }
 
