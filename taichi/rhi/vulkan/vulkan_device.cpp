@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -2048,7 +2049,16 @@ StreamSemaphore VulkanStream::submit(
 
   auto fence = vkapi::create_fence(buffer->device, 0);
 
-  // Resource tracking, check previously submitted commands
+  // Resource tracking: a command list whose fence has signalled is done, so what it holds, the buffers bound to its
+  // descriptor sets among it, is released now rather than at the next full sync
+  submitted_cmdbuffers_.erase(
+      std::remove_if(submitted_cmdbuffers_.begin(), submitted_cmdbuffers_.end(),
+                     [](const TrackedCmdbuf &tracked) {
+                       return vkGetFenceStatus(tracked.fence->device,
+                                               tracked.fence->fence) ==
+                              VK_SUCCESS;
+                     }),
+      submitted_cmdbuffers_.end());
   submitted_cmdbuffers_.push_back(TrackedCmdbuf{fence, buffer});
 
   BAIL_ON_VK_BAD_RESULT_NO_RETURN(
