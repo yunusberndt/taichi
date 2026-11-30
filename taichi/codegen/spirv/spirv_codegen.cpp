@@ -2204,7 +2204,12 @@ class TaskCodegen : public IRVisitor {
           ir_->i32_type(), stmt->begin_value, false);  // Named Constant
       total_elems = ir_->int_immediate_number(ir_->i32_type(), num_elems,
                                               false);  // Named Constant
-      task_attribs_.advisory_total_num_threads = num_elems;
+      // One thread per element would leave each thread-local accumulator a single value, so a task with
+      // thread-local storage launches the grid-stride thread count, as for a range known only at run time
+      task_attribs_.advisory_total_num_threads =
+          stmt->tls_prologue
+              ? std::min(num_elems, kMaxNumThreadsGridStrideLoop)
+              : num_elems;
     } else {
       spirv::Value end_expr_value;
       if (stmt->end_stmt) {
