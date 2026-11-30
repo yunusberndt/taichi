@@ -568,7 +568,8 @@ llvm::Value *TaskCodeGenLLVM::create_real_min_max(bool is_min,
   auto min_max = [&](llvm::Value *a, llvm::Value *b) {
     return is_min ? builder->CreateMinNum(a, b) : builder->CreateMaxNum(a, b);
   };
-  // LLVM 15 cannot select an nnan min or max of half vectors on x86 without AVX-512 FP16, so f16 keeps minnum
+  // LLVM 15 cannot select any min or max of half vectors on x86 without AVX-512 FP16, and the guard would let the
+  // vectoriser make one, so f16 keeps minnum, which it never vectorises
   if (!compile_config.fast_math || !arch_is_cpu(current_arch()) ||
       lhs->getType()->getScalarType()->isHalfTy()) {
     return min_max(lhs, rhs);
