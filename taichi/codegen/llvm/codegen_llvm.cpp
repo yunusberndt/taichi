@@ -1604,6 +1604,11 @@ void TaskCodeGenLLVM::visit(GlobalStoreStmt *stmt) {
     } else {
       TI_NOT_IMPLEMENTED;
     }
+  } else if (auto tensor_type = stmt->val->ret_type->cast<TensorType>()) {
+    // A tensor in a field or an ndarray is aligned to its element, not to the LLVM vector type
+    builder->CreateAlignedStore(
+        llvm_val[stmt->val], llvm_val[stmt->dest],
+        llvm::MaybeAlign(data_type_size(tensor_type->get_element_type())));
   } else {
     builder->CreateStore(llvm_val[stmt->val], llvm_val[stmt->dest]);
   }
@@ -1645,6 +1650,12 @@ void TaskCodeGenLLVM::create_global_load(GlobalLoadStmt *stmt,
     if (should_cache_as_read_only) {
       llvm_val[stmt] =
           create_intrinsic_load(ptr, tlctx->get_data_type(stmt->ret_type));
+    } else if (auto tensor_type = stmt->ret_type->cast<TensorType>()) {
+      // A tensor in a field or an ndarray is aligned to its element, not to the LLVM vector type
+      llvm_val[stmt] = builder->CreateAlignedLoad(
+          tlctx->get_data_type(stmt->ret_type), ptr,
+          llvm::MaybeAlign(
+              data_type_size(tensor_type->get_element_type())));
     } else {
       llvm_val[stmt] =
           builder->CreateLoad(tlctx->get_data_type(stmt->ret_type), ptr);
@@ -1851,15 +1862,22 @@ void TaskCodeGenLLVM::visit(GetChStmt *stmt) {
         stmt->output_snode->get_ch_from_parent_func_name(),
         builder->CreateBitCast(llvm_val[stmt->input_ptr],
                                llvm::PointerType::getInt8PtrTy(*llvm_context)));
+    // A field read as one tensor starts at its first component, and its components follow it in the cell
+    auto pointee = stmt->ret_type.ptr_removed();
     llvm_val[stmt] = builder->CreateBitCast(
-        ch, llvm::PointerType::get(StructCompilerLLVM::get_llvm_node_type(
-                                       module.get(), stmt->output_snode),
-                                   0));
+        ch, llvm::PointerType::get(
+                pointee->is<TensorType>()
+                    ? tlctx->get_data_type(pointee)
+                    : StructCompilerLLVM::get_llvm_node_type(
+                          module.get(), stmt->output_snode),
+                0));
   }
 }
 
 void TaskCodeGenLLVM::visit(MatrixPtrStmt *stmt) {
-  if (stmt->offset_used_as_index()) {
+  // A field read as one tensor is indexed like a local tensor; only a dynamically indexed field takes a byte offset
+  if (stmt->offset_used_as_index() ||
+      stmt->origin->ret_type.ptr_removed()->is<TensorType>()) {
     auto type = tlctx->get_data_type(stmt->origin->ret_type.ptr_removed());
 
     auto casted_ptr = builder->CreateBitCast(llvm_val[stmt->origin],
