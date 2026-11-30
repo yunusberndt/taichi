@@ -406,6 +406,12 @@ void VulkanPipeline::create_shader_stages(const Params &params) {
     shader_stage_info.stage = code_view.stage;
     shader_stage_info.module = shader_module;
     shader_stage_info.pName = "main";
+    // SubgroupSize then reads the width the driver runs the shader at, which can be below the device's subgroupSize
+    if (code_view.stage == VK_SHADER_STAGE_COMPUTE_BIT &&
+        ti_device_.vk_caps().subgroup_size_control) {
+      shader_stage_info.flags |=
+          VK_PIPELINE_SHADER_STAGE_CREATE_ALLOW_VARYING_SUBGROUP_SIZE_BIT_EXT;
+    }
 
     shader_modules_.push_back(shader_module);
   }

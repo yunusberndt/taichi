@@ -579,6 +579,8 @@ void VulkanDeviceCreator::create_logical_device(bool manual_create) {
       enabled_extensions.push_back(ext.extensionName);
     } else if (name == VK_KHR_SHADER_SUBGROUP_EXTENDED_TYPES_EXTENSION_NAME) {
       enabled_extensions.push_back(ext.extensionName);
+    } else if (name == VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME) {
+      enabled_extensions.push_back(ext.extensionName);
     } else if (name == VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME) {
       enabled_extensions.push_back(ext.extensionName);
     } else if (name == VK_KHR_SPIRV_1_4_EXTENSION_NAME) {
@@ -719,6 +721,9 @@ void VulkanDeviceCreator::create_logical_device(bool manual_create) {
       shader_subgroup_extended_types_feature{};
   shader_subgroup_extended_types_feature.sType =
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_EXTENDED_TYPES_FEATURES;
+  VkPhysicalDeviceSubgroupSizeControlFeaturesEXT subgroup_size_control_feature{};
+  subgroup_size_control_feature.sType =
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES_EXT;
 
   VkPhysicalDeviceBufferDeviceAddressFeaturesKHR
       buffer_device_address_feature{};
@@ -757,6 +762,10 @@ void VulkanDeviceCreator::create_logical_device(bool manual_create) {
       shader_subgroup_extended_types_enable{};
   shader_subgroup_extended_types_enable.sType =
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_EXTENDED_TYPES_FEATURES;
+
+  VkPhysicalDeviceSubgroupSizeControlFeaturesEXT subgroup_size_control_enable{};
+  subgroup_size_control_enable.sType =
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES_EXT;
   // END PATCH
 
   if (ti_device_->vk_caps().physical_device_features2) {
@@ -856,6 +865,18 @@ void VulkanDeviceCreator::create_logical_device(bool manual_create) {
         caps.set(DeviceCapability::spirv_has_subgroup_extended_types, true);
         shader_subgroup_extended_types_enable.shaderSubgroupExtendedTypes =
             VK_TRUE;
+      }
+    }
+
+    // Subgroup size control: core in Vulkan 1.3, otherwise the EXT extension. Without it a shader below SPIR-V 1.6
+    // reads SubgroupSize as the device's subgroupSize, whatever width the driver runs the shader at
+    if (CHECK_VERSION(1, 3) ||
+        CHECK_EXTENSION(VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME)) {
+      features2.pNext = &subgroup_size_control_feature;
+      vkGetPhysicalDeviceFeatures2KHR(physical_device_, &features2);
+      if (subgroup_size_control_feature.subgroupSizeControl) {
+        ti_device_->vk_caps().subgroup_size_control = true;
+        subgroup_size_control_enable.subgroupSizeControl = VK_TRUE;
       }
     }
 
@@ -1059,6 +1080,10 @@ void VulkanDeviceCreator::create_logical_device(bool manual_create) {
   if (shader_subgroup_extended_types_enable.shaderSubgroupExtendedTypes) {
     append2(reinterpret_cast<VkBaseOutStructure *>(
         &shader_subgroup_extended_types_enable));
+  }
+  if (subgroup_size_control_enable.subgroupSizeControl) {
+    append2(
+        reinterpret_cast<VkBaseOutStructure *>(&subgroup_size_control_enable));
   }
 
   // Append features2_enable to the TAIL of whatever is already in
