@@ -133,6 +133,16 @@ class TaskCodegen : public IRVisitor {
     kernel_function_ = ir_->new_function();  // void main();
     ir_->debug_name(spv::OpName, kernel_function_, "main");
 
+    // The atomics whose old value a statement reads
+    for (auto *s : irpass::analysis::gather_statements(
+             task_ir_, [](Stmt *) { return true; })) {
+      for (auto *operand : s->get_operands()) {
+        if (operand != nullptr && operand->is<AtomicOpStmt>()) {
+          atomics_with_used_result_.insert(operand);
+        }
+      }
+    }
+
     // A shared array that a compare-and-swap loop writes to holds unsigned words, as the swap needs an integer
     // pointer: 8- and 16-bit elements, every float (the float atomic features cover buffers alone) and mul.
     for (auto *s : irpass::analysis::gather_statements(
@@ -145,6 +155,12 @@ class TaskCodegen : public IRVisitor {
           (data_type_bits(dt) < 32 || is_real(dt) ||
            atomic->op_type == AtomicOpType::mul)) {
         word_arrays_.insert(ptr->origin);
+      }
+      // and one that a 64-bit atomic splits into two 32-bit atomics holds each element as two words
+      if (ptr && ptr->origin->is<AllocaStmt>() &&
+          ptr->origin->as<AllocaStmt>()->is_shared &&
+          splits_into_word_pair(atomic, /*shared=*/true)) {
+        pair_arrays_.insert(ptr->origin);
       }
     }
 
@@ -304,7 +320,10 @@ class TaskCodegen : public IRVisitor {
       auto elem_num = tensor_type->get_num_elements();
       const auto elem_dt = tensor_type->get_element_type();
       spirv::SType elem_type = ir_->get_primitive_type(elem_dt);
-      if (word_arrays_.count(alloca)) {  // 8- and 16-bit elements pack four or two to a 32-bit word
+      if (pair_arrays_.count(alloca)) {  // each 64-bit element as two 32-bit words, the low one first
+        elem_type = ir_->u32_type();
+        elem_num *= 2;
+      } else if (word_arrays_.count(alloca)) {  // 8- and 16-bit elements pack four or two to a 32-bit word
         const auto bytes = ir_->get_primitive_type_size(elem_dt);
         elem_type = bytes < 4 ? ir_->u32_type() : ir_->get_primitive_uint_type(elem_dt);
         elem_num = bytes < 4 ? (elem_num * bytes + 3) / 4 : elem_num;
@@ -333,7 +352,11 @@ class TaskCodegen : public IRVisitor {
     if (stmt->offset_used_as_index()) {
       if (stmt->origin->is<AllocaStmt>()) {
         spirv::SType elem_type = ir_->get_primitive_type(dt);
-        if (word_arrays_.count(stmt->origin)) {
+        if (pair_arrays_.count(stmt->origin)) {  // the element's low word sits at twice its index
+          elem_type = ir_->u32_type();
+          offset_val = ir_->mul(
+              offset_val, ir_->uint_immediate_number(offset_val.stype, 2));
+        } else if (word_arrays_.count(stmt->origin)) {
           const auto bytes = ir_->get_primitive_type_size(dt);
           elem_type = bytes < 4 ? ir_->u32_type() : ir_->get_primitive_uint_type(dt);
           if (bytes < 4) {  // the word holding the element, and the bit the element starts at within it
@@ -351,6 +374,12 @@ class TaskCodegen : public IRVisitor {
             ir_->get_pointer_type(elem_type, origin_val.stype.storage_class);
         ptr_val = ir_->make_value(spv::OpAccessChain, ptr_type, origin_val,
                                   offset_val);
+        if (pair_arrays_.count(stmt->origin)) {  // and its high word right after
+          pair_high_words_[stmt] = ir_->make_value(
+              spv::OpAccessChain, ptr_type, origin_val,
+              ir_->add(offset_val,
+                       ir_->uint_immediate_number(offset_val.stype, 1)));
+        }
         if (stmt->origin->as<AllocaStmt>()->is_shared) {
           ptr_to_buffers_[stmt] = ptr_to_buffers_[stmt->origin];
         }
@@ -375,7 +404,11 @@ class TaskCodegen : public IRVisitor {
     spirv::Value ptr_val = ir_->query_value(ptr->raw_name());
     const auto dt = stmt->element_type();
     spirv::Value val;
-    if (word_shifts_.count(ptr)) {
+    if (pair_high_words_.count(ptr)) {
+      val = join_word_pair(
+          ir_->load_variable(ptr_val, ir_->u32_type()),
+          ir_->load_variable(pair_high_words_.at(ptr), ir_->u32_type()), dt);
+    } else if (word_shifts_.count(ptr)) {
       val = ir_->word_element(ir_->load_variable(ptr_val, ir_->u32_type()),
                               word_shifts_.at(ptr), dt);
     } else if (ptr->is<MatrixPtrStmt>() &&
@@ -394,7 +427,11 @@ class TaskCodegen : public IRVisitor {
     spirv::Value ptr_val = ir_->query_value(stmt->dest->raw_name());
     spirv::Value val = ir_->query_value(stmt->val->raw_name());
     const auto dt = stmt->dest->element_type().ptr_removed();
-    if (word_shifts_.count(stmt->dest)) {  // storing the whole word would erase its other elements
+    if (pair_high_words_.count(stmt->dest)) {
+      auto [low, high] = word_pair_of(val);
+      ir_->store_variable(ptr_val, low);
+      ir_->store_variable(pair_high_words_.at(stmt->dest), high);
+    } else if (word_shifts_.count(stmt->dest)) {  // storing the whole word would erase its other elements
       ir_->atomic_operation_in_word(
           ptr_val, word_shifts_.at(stmt->dest), val,
           [](spirv::Value, spirv::Value stored) { return stored; }, dt);
@@ -1664,18 +1701,25 @@ class TaskCodegen : public IRVisitor {
     spirv::Value dest_val = ir_->query_value(stmt->dest->raw_name());
     // Shared arrays have already created an accesschain, use it directly.
     const bool dest_is_ptr = dest_val.stype.flag == TypeKind::kPtr;
+    // a target reached through a physical address is not split
+    const bool split_into_words = dest_val.stype.dt != PrimitiveType::u64 &&
+                                  splits_into_word_pair(stmt, dest_is_ptr);
 
-    // Fail here rather than crash the driver: 64-bit atomics and the f64 emulation need the device's 64-bit
-    // atomics where the target lives, and no lock-free emulation of them exists on 32-bit atomics.
-    if (data_type_bits(dt) == 64 &&
+    // Fail here rather than crash the driver: the other 64-bit atomics and the f64 emulation need the device's
+    // 64-bit atomics where the target lives, and no lock-free emulation of them exists on 32-bit atomics.
+    if (data_type_bits(dt) == 64 && !split_into_words &&
         !caps_->get(dest_is_ptr ? DeviceCapability::spirv_has_shared_atomic_int64
                                 : DeviceCapability::spirv_has_atomic_int64) &&
         !(!dest_is_ptr && dt->is_primitive(PrimitiveTypeID::f64) &&
           stmt->op_type == AtomicOpType::add &&
           caps_->get(DeviceCapability::spirv_has_atomic_float64_add))) {
-      TI_ERROR("atomic {} on {}: the device has no 64-bit atomics on {}",
+      TI_ERROR("atomic {} on {}: the device has no 64-bit atomics on {}{}",
                atomic_op_type_name(stmt->op_type), data_type_name(dt),
-               dest_is_ptr ? "shared arrays" : "global fields");
+               dest_is_ptr ? "shared arrays" : "global fields",
+               word_pair_op(stmt) && atomics_with_used_result_.count(stmt)
+                   ? ", and their emulation by two 32-bit atomics has no "
+                     "old value to return, which this kernel reads"
+                   : "");
     }
     // 8- and 16-bit elements take a compare-and-swap loop on their 32-bit word, but for a native f16 add
     const bool in_word =
@@ -1748,8 +1792,22 @@ class TaskCodegen : public IRVisitor {
 
     spirv::Value addr_ptr;
     spirv::Value shift;  // where an in_word element starts within its word
+    spirv::Value high_word_ptr;  // the high word of a target split into two
 
-    if (in_word && dest_is_ptr) {
+    if (split_into_words && dest_is_ptr) {
+      addr_ptr = dest_val;
+      high_word_ptr = pair_high_words_.at(stmt->dest);
+    } else if (split_into_words) {  // the low word at the element's byte offset, the high word after it
+      spirv::Value buffer = get_buffer_value(ptr_to_buffers_.at(stmt->dest),
+                                             PrimitiveType::u32);
+      spirv::Value index = ir_->make_value(
+          spv::OpShiftRightLogical, dest_val.stype, dest_val,
+          ir_->uint_immediate_number(dest_val.stype, 2));
+      addr_ptr = ir_->struct_array_access(ir_->u32_type(), buffer, index);
+      high_word_ptr = ir_->struct_array_access(
+          ir_->u32_type(), buffer,
+          ir_->add(index, ir_->uint_immediate_number(dest_val.stype, 1)));
+    } else if (in_word && dest_is_ptr) {
       addr_ptr = dest_val;
       shift = word_shifts_.at(stmt->dest);
     } else if (in_word) {
@@ -1797,7 +1855,40 @@ class TaskCodegen : public IRVisitor {
 
     auto ret_type = ir_->get_primitive_type(dt);
 
-    if (in_word) {
+    if (split_into_words) {
+      // the barrier of a native atomic, then one atomic per half; an add carries out of the low half into the high
+      ir_->make_inst(
+          spv::OpMemoryBarrier, ir_->const_i32_one_,
+          ir_->uint_immediate_number(
+              ir_->u32_type(), spv::MemorySemanticsAcquireReleaseMask |
+                                   spv::MemorySemanticsUniformMemoryMask));
+      const bool carries = stmt->op_type == AtomicOpType::add ||
+                           stmt->op_type == AtomicOpType::sub;
+      auto [low, high] = word_pair_of(
+          stmt->op_type == AtomicOpType::sub
+              ? ir_->make_value(spv::OpSNegate, data.stype, data)
+              : data);
+      const spv::Op word_op =
+          carries ? spv::OpAtomicIAdd
+          : stmt->op_type == AtomicOpType::bit_and ? spv::OpAtomicAnd
+          : stmt->op_type == AtomicOpType::bit_or  ? spv::OpAtomicOr
+                                                   : spv::OpAtomicXor;
+      spirv::Value old_low = ir_->make_value(
+          word_op, ir_->u32_type(), addr_ptr, /*scope=*/ir_->const_i32_one_,
+          /*semantics=*/ir_->const_i32_zero_, low);
+      if (carries) {  // the low half wrapped exactly when its new value is below its old one
+        high = ir_->add(
+            high, ir_->select(ir_->lt(ir_->add(old_low, low), old_low),
+                              ir_->uint_immediate_number(ir_->u32_type(), 1),
+                              ir_->uint_immediate_number(ir_->u32_type(), 0)));
+      }
+      spirv::Value old_high = ir_->make_value(
+          word_op, ir_->u32_type(), high_word_ptr,
+          /*scope=*/ir_->const_i32_one_, /*semantics=*/ir_->const_i32_zero_,
+          high);
+      // the halves are read at different moments; no statement reads this value
+      val = join_word_pair(old_low, old_high, dt);
+    } else if (in_word) {
       std::function<spirv::Value(spirv::Value, spirv::Value)> op;
       if (stmt->op_type == AtomicOpType::add) {
         op = [&](spirv::Value a, spirv::Value b) { return ir_->add(a, b); };
@@ -2417,6 +2508,52 @@ class TaskCodegen : public IRVisitor {
     task_attribs_.texture_binds = get_texture_binds();
   }
 
+  // A 64-bit integer add, sub, and, or or xor, which can run as one 32-bit atomic per half of the value
+  static bool word_pair_op(const AtomicOpStmt *atomic) {
+    const auto dt = atomic->dest->element_type().ptr_removed();
+    return is_integral(dt) && data_type_bits(dt) == 64 &&
+           (atomic->op_type == AtomicOpType::add ||
+            atomic->op_type == AtomicOpType::sub ||
+            atomic->op_type == AtomicOpType::bit_and ||
+            atomic->op_type == AtomicOpType::bit_or ||
+            atomic->op_type == AtomicOpType::bit_xor);
+  }
+
+  // It runs so where the device has no 64-bit atomics on the target and no statement reads its old value: the final
+  // value is exact, but the two halves change at different moments, so no old value of the whole exists
+  bool splits_into_word_pair(const AtomicOpStmt *atomic, bool shared) {
+    return word_pair_op(atomic) &&
+           !caps_->get(shared ? DeviceCapability::spirv_has_shared_atomic_int64
+                              : DeviceCapability::spirv_has_atomic_int64) &&
+           !atomics_with_used_result_.count(atomic);
+  }
+
+  // The low and high 32-bit words of a 64-bit integer
+  std::pair<spirv::Value, spirv::Value> word_pair_of(spirv::Value value) {
+    spirv::Value bits =
+        value.stype.id == ir_->u64_type().id
+            ? value
+            : ir_->make_value(spv::OpBitcast, ir_->u64_type(), value);
+    return {ir_->make_value(spv::OpUConvert, ir_->u32_type(), bits),
+            ir_->make_value(
+                spv::OpUConvert, ir_->u32_type(),
+                ir_->make_value(spv::OpShiftRightLogical, ir_->u64_type(), bits,
+                                ir_->uint_immediate_number(ir_->u64_type(), 32)))};
+  }
+
+  // The 64-bit integer of type dt made of these low and high 32-bit words
+  spirv::Value join_word_pair(spirv::Value low, spirv::Value high, DataType dt) {
+    spirv::Value bits = ir_->make_value(
+        spv::OpBitwiseOr, ir_->u64_type(),
+        ir_->make_value(spv::OpUConvert, ir_->u64_type(), low),
+        ir_->make_value(spv::OpShiftLeftLogical, ir_->u64_type(),
+                        ir_->make_value(spv::OpUConvert, ir_->u64_type(), high),
+                        ir_->uint_immediate_number(ir_->u64_type(), 32)));
+    return is_signed(dt) ? ir_->make_value(spv::OpBitcast,
+                                           ir_->get_primitive_type(dt), bits)
+                         : bits;
+  }
+
   spirv::Value at_buffer(const Stmt *ptr, DataType dt) {
     spirv::Value ptr_val = ir_->query_value(ptr->raw_name());
 
@@ -2903,6 +3040,9 @@ class TaskCodegen : public IRVisitor {
       argid_to_tex_value_;
   std::unordered_set<const Stmt *> word_arrays_;  // shared arrays held as unsigned words
   std::unordered_map<const Stmt *, spirv::Value> word_shifts_;  // where a packed element starts in its word
+  std::unordered_set<const Stmt *> atomics_with_used_result_;
+  std::unordered_set<const Stmt *> pair_arrays_;  // shared arrays holding each 64-bit element as two words
+  std::unordered_map<const Stmt *, spirv::Value> pair_high_words_;  // the high word of such an element
   std::unordered_map<std::size_t, spirv::Value> tls_vars_;  // thread-local storage, by offset
 };
 }  // namespace
