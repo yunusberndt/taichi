@@ -17,11 +17,144 @@
 #include "llvm/Transforms/IPO.h"
 #include "llvm/Transforms/IPO/PassManagerBuilder.h"
 #include "llvm/Analysis/TargetTransformInfo.h"
+#include "llvm/Analysis/ValueTracking.h"
 #include "llvm/ExecutionEngine/Orc/JITTargetMachineBuilder.h"
+#include "llvm/IR/IRBuilder.h"
+#include "llvm/IR/Instructions.h"
+#include "llvm/IR/LegacyPassManager.h"
+#include "llvm/Pass.h"
+
+#include <map>
+#include <set>
 
 namespace taichi::lang {
 
 namespace {
+
+// The constant that guard puts in place of x when x is NaN, if guard is select(fcmp uno x, x), constant, x), or its
+// mirror on fcmp ord; nullptr for any other select
+llvm::Constant *nan_guard_constant(llvm::SelectInst *guard, llvm::Value *x) {
+  auto test = llvm::dyn_cast<llvm::FCmpInst>(guard->getCondition());
+  if (test == nullptr) {
+    return nullptr;
+  }
+  // LLVM may rewrite fcmp uno x, x as fcmp uno x, 0.0
+  auto x_or_number = [&](llvm::Value *operand) {
+    return operand == x || (llvm::isa<llvm::Constant>(operand) &&
+                            llvm::isKnownNeverNaN(operand, nullptr));
+  };
+  if (!x_or_number(test->getOperand(0)) || !x_or_number(test->getOperand(1)) ||
+      (test->getOperand(0) != x && test->getOperand(1) != x)) {
+    return nullptr;
+  }
+  llvm::Value *replacement = nullptr;
+  if (test->getPredicate() == llvm::FCmpInst::FCMP_UNO &&
+      guard->getFalseValue() == x) {
+    replacement = guard->getTrueValue();
+  } else if (test->getPredicate() == llvm::FCmpInst::FCMP_ORD &&
+             guard->getTrueValue() == x) {
+    replacement = guard->getFalseValue();
+  }
+  auto constant = llvm::dyn_cast_or_null<llvm::Constant>(replacement);
+  return constant != nullptr && llvm::isKnownNeverNaN(constant, nullptr)
+             ? constant
+             : nullptr;
+}
+
+// A phi whose every use is the same NaN guard takes that guard on its incoming values instead.  A running min or max
+// guarded by create_real_min_max then reads its phi directly, the form LLVM's loop vectoriser takes as a reduction.
+class MoveNaNGuardsToPhiInputs : public llvm::FunctionPass {
+ public:
+  static char ID;
+
+  MoveNaNGuardsToPhiInputs() : llvm::FunctionPass(ID) {
+  }
+
+  llvm::StringRef getPassName() const override {
+    return "Move NaN guards to phi inputs";
+  }
+
+  void getAnalysisUsage(llvm::AnalysisUsage &usage) const override {
+    usage.setPreservesCFG();
+  }
+
+  bool runOnFunction(llvm::Function &function) override {
+    std::vector<llvm::PHINode *> phis;
+    for (auto &block : function) {
+      for (auto &phi : block.phis()) {
+        if (phi.getType()->isFPOrFPVectorTy()) {
+          phis.push_back(&phi);
+        }
+      }
+    }
+    bool changed = false;
+    for (auto phi : phis) {
+      changed |= move_guards(phi);
+    }
+    return changed;
+  }
+
+ private:
+  static bool move_guards(llvm::PHINode *phi) {
+    llvm::Constant *replacement = nullptr;
+    std::set<llvm::SelectInst *> guards;
+    std::set<llvm::FCmpInst *> tests;
+    for (auto user : phi->users()) {
+      if (auto test = llvm::dyn_cast<llvm::FCmpInst>(user)) {
+        tests.insert(test);
+        continue;
+      }
+      auto guard = llvm::dyn_cast<llvm::SelectInst>(user);
+      auto constant = guard != nullptr ? nan_guard_constant(guard, phi) : nullptr;
+      if (constant == nullptr ||
+          (replacement != nullptr && constant != replacement)) {
+        return false;
+      }
+      replacement = constant;
+      guards.insert(guard);
+    }
+    if (guards.empty()) {
+      return false;
+    }
+    // A test of the phi that decides anything besides these guards would see the replaced value
+    for (auto test : tests) {
+      for (auto user : test->users()) {
+        auto guard = llvm::dyn_cast<llvm::SelectInst>(user);
+        if (guard == nullptr || guards.count(guard) == 0) {
+          return false;
+        }
+      }
+    }
+    // One guard per incoming block, since a phi must take one value from each block however often it lists it
+    std::map<llvm::BasicBlock *, llvm::Value *> guarded_inputs;
+    for (unsigned i = 0; i < phi->getNumIncomingValues(); i++) {
+      auto input = phi->getIncomingValue(i);
+      if (llvm::isKnownNeverNaN(input, nullptr)) {
+        continue;
+      }
+      auto from = phi->getIncomingBlock(i);
+      auto &guarded = guarded_inputs[from];
+      if (guarded == nullptr) {
+        llvm::IRBuilder<> builder(from->getTerminator());
+        guarded = builder.CreateSelect(builder.CreateFCmpUNO(input, input),
+                                       replacement, input);
+      }
+      phi->setIncomingValue(i, guarded);
+    }
+    for (auto guard : guards) {
+      guard->replaceAllUsesWith(phi);
+      guard->eraseFromParent();
+    }
+    for (auto test : tests) {
+      if (test->use_empty()) {
+        test->eraseFromParent();
+      }
+    }
+    return true;
+  }
+};
+
+char MoveNaNGuardsToPhiInputs::ID = 0;
 
 class TaskCodeGenCPU : public TaskCodeGenLLVM {
  public:
@@ -289,6 +422,13 @@ void KernelCodeGenCPU::optimize_module(llvm::Module *module) {
   b.Inliner = llvm::createFunctionInliningPass(b.OptLevel, 0, false);
   b.LoopVectorize = true;
   b.SLPVectorize = true;
+  if (compile_config.fast_math) {
+    b.addExtension(llvm::PassManagerBuilder::EP_VectorizerStart,
+                   [](const llvm::PassManagerBuilder &,
+                      llvm::legacy::PassManagerBase &passes) {
+                     passes.add(new MoveNaNGuardsToPhiInputs());
+                   });
+  }
 
   target_machine->adjustPassManager(b);
 

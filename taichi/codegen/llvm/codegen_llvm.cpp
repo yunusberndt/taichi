@@ -562,6 +562,34 @@ void TaskCodeGenLLVM::create_elementwise_binary(
   llvm_val[stmt] = result;
 }
 
+llvm::Value *TaskCodeGenLLVM::create_real_min_max(bool is_min,
+                                                  llvm::Value *lhs,
+                                                  llvm::Value *rhs) {
+  auto min_max = [&](llvm::Value *a, llvm::Value *b) {
+    return is_min ? builder->CreateMinNum(a, b) : builder->CreateMaxNum(a, b);
+  };
+  if (!compile_config.fast_math || !arch_is_cpu(current_arch())) {
+    return min_max(lhs, rhs);
+  }
+  // A NaN operand becomes the infinity min or max ignores, so the result skips NaN as minnum does, and the nnan flag
+  // that follows is true: with it LLVM vectorises a running min or max, which it does not for minnum without it
+  llvm::IRBuilderBase::FastMathFlagGuard flag_guard(*builder);
+  auto min_max_flags = builder->getFastMathFlags();
+  // ninf would make that infinity poison
+  builder->clearFastMathFlags();
+  auto ignored = llvm::ConstantFP::getInfinity(lhs->getType(), !is_min);
+  auto guarded = [&](llvm::Value *value) {
+    return builder->CreateSelect(builder->CreateFCmpUNO(value, value),
+                                 ignored, value);
+  };
+  auto lhs_guarded = guarded(lhs);
+  auto rhs_guarded = guarded(rhs);
+  min_max_flags.setNoInfs(false);
+  min_max_flags.setNoNaNs();
+  builder->setFastMathFlags(min_max_flags);
+  return min_max(lhs_guarded, rhs_guarded);
+}
+
 void TaskCodeGenLLVM::visit(BinaryOpStmt *stmt) {
   auto op = stmt->op_type;
   auto ret_type = stmt->ret_type;
@@ -677,8 +705,8 @@ void TaskCodeGenLLVM::visit(BinaryOpStmt *stmt) {
   }
 
     if (is_real(ret_type.get_element_type())) {
-      llvm_val[stmt] =
-          builder->CreateMaxNum(llvm_val[stmt->lhs], llvm_val[stmt->rhs]);
+      llvm_val[stmt] = create_real_min_max(false, llvm_val[stmt->lhs],
+                                           llvm_val[stmt->rhs]);
     }
     BINARYOP_MAX(u8)
     BINARYOP_MAX(i8)
@@ -718,8 +746,8 @@ void TaskCodeGenLLVM::visit(BinaryOpStmt *stmt) {
   }
 
     if (is_real(ret_type.get_element_type())) {
-      llvm_val[stmt] =
-          builder->CreateMinNum(llvm_val[stmt->lhs], llvm_val[stmt->rhs]);
+      llvm_val[stmt] = create_real_min_max(true, llvm_val[stmt->lhs],
+                                           llvm_val[stmt->rhs]);
     }
     BINARYOP_MIN(u8)
     BINARYOP_MIN(i8)
