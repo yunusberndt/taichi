@@ -80,6 +80,8 @@ class TI_DLL_EXPORT VulkanDeviceCreator {
   void create_logical_device(bool manual_create);
 
   VkInstance instance_{VK_NULL_HANDLE};
+  // false when instance_ is the kept instance, which outlives this creator
+  bool owns_instance_{false};
   VkDebugUtilsMessengerEXT debug_messenger_{VK_NULL_HANDLE};
   VkPhysicalDevice physical_device_{VK_NULL_HANDLE};
   VulkanQueueFamilyIndices queue_family_indices_;

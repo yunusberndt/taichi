@@ -2,8 +2,8 @@
 
 #include <algorithm>
 #include <iostream>
-#include <map>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <tuple>
@@ -24,18 +24,20 @@ const std::vector<const char *> kValidationLayers = {
     "VK_LAYER_KHRONOS_validation",
 };
 
-// An instance lives until the process exits and is handed to every later creator asking for the same API version,
-// validation layer and instance extensions, together with the capabilities its creation recorded.
+// One instance outlives its creator and is handed to every later creator asking for the same API version, validation
+// layer and instance extensions, with the capabilities its creation recorded.  Only one is kept: AMD's implicit
+// switchable-graphics layer crashes on calls to an instance made before another that is still alive.
 struct KeptInstance {
+  std::tuple<uint32_t, bool, std::vector<std::string>> key;
   VkInstance instance{VK_NULL_HANDLE};
+  int creators_using{0};
   bool enable_validation_layer{false};
   bool surface{false};
   bool physical_device_features2{false};
   uint32_t vk_api_version{0};
 };
-std::mutex kept_instances_mutex;
-std::map<std::tuple<uint32_t, bool, std::vector<std::string>>, KeptInstance>
-    kept_instances;
+std::mutex kept_instance_mutex;
+std::optional<KeptInstance> kept_instance;
 
 bool check_validation_layer_support() {
   uint32_t layer_count;
@@ -307,6 +309,12 @@ VulkanDeviceCreator::~VulkanDeviceCreator() {
                                       kNoVkAllocCallbacks);
   }
   vkDestroyDevice(device_, kNoVkAllocCallbacks);
+  if (owns_instance_) {
+    vkDestroyInstance(instance_, kNoVkAllocCallbacks);
+  } else {
+    std::lock_guard<std::mutex> lock(kept_instance_mutex);
+    kept_instance->creators_using--;
+  }
 }
 
 void VulkanDeviceCreator::create_instance(uint32_t vk_api_version,
@@ -317,16 +325,21 @@ void VulkanDeviceCreator::create_instance(uint32_t vk_api_version,
   std::sort(requested_extensions.begin(), requested_extensions.end());
   const auto key = std::make_tuple(
       vk_api_version, params_.enable_validation_layer, requested_extensions);
-  std::lock_guard<std::mutex> lock(kept_instances_mutex);
-  if (auto kept = kept_instances.find(key); kept != kept_instances.end()) {
-    instance_ = kept->second.instance;
-    params_.enable_validation_layer = kept->second.enable_validation_layer;
-    ti_device_->vk_caps().surface = kept->second.surface;
+  std::lock_guard<std::mutex> lock(kept_instance_mutex);
+  if (kept_instance && kept_instance->key == key) {
+    instance_ = kept_instance->instance;
+    kept_instance->creators_using++;
+    params_.enable_validation_layer = kept_instance->enable_validation_layer;
+    ti_device_->vk_caps().surface = kept_instance->surface;
     ti_device_->vk_caps().physical_device_features2 =
-        kept->second.physical_device_features2;
-    ti_device_->vk_caps().vk_api_version = kept->second.vk_api_version;
+        kept_instance->physical_device_features2;
+    ti_device_->vk_caps().vk_api_version = kept_instance->vk_api_version;
     VulkanLoader::instance().load_instance(instance_);
     return;
+  }
+  if (kept_instance && kept_instance->creators_using == 0) {
+    vkDestroyInstance(kept_instance->instance, kNoVkAllocCallbacks);
+    kept_instance.reset();
   }
 
   VkApplicationInfo app_info{};
@@ -445,10 +458,17 @@ void VulkanDeviceCreator::create_instance(uint32_t vk_api_version,
   }
 
   VulkanLoader::instance().load_instance(instance_);
-  kept_instances[key] = {instance_, params_.enable_validation_layer,
-                         ti_device_->vk_caps().surface,
-                         ti_device_->vk_caps().physical_device_features2,
-                         ti_device_->vk_caps().vk_api_version};
+  // a creator still using the kept instance leaves this one to live and die with its own creator
+  owns_instance_ = kept_instance.has_value();
+  if (!owns_instance_) {
+    kept_instance = KeptInstance{key,
+                                 instance_,
+                                 1,
+                                 params_.enable_validation_layer,
+                                 ti_device_->vk_caps().surface,
+                                 ti_device_->vk_caps().physical_device_features2,
+                                 ti_device_->vk_caps().vk_api_version};
+  }
 }
 
 void VulkanDeviceCreator::setup_debug_messenger() {
