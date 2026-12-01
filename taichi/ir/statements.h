@@ -1468,6 +1468,9 @@ class OffloadedStmt : public Stmt {
 
   std::unique_ptr<Stmt> clone() const override;
 
+  // end_stmt is not a registered operand, so it is redirected here explicitly
+  void replace_operand_with(Stmt *old_stmt, Stmt *new_stmt) override;
+
   void all_blocks_accept(IRVisitor *visitor, bool skip_mesh_prologue = false);
 
   TI_STMT_DEF_FIELDS(ret_type /*inherited from Stmt*/,

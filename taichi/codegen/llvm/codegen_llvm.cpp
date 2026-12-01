@@ -562,6 +562,37 @@ void TaskCodeGenLLVM::create_elementwise_binary(
   llvm_val[stmt] = result;
 }
 
+llvm::Value *TaskCodeGenLLVM::create_real_min_max(bool is_min,
+                                                  llvm::Value *lhs,
+                                                  llvm::Value *rhs) {
+  auto min_max = [&](llvm::Value *a, llvm::Value *b) {
+    return is_min ? builder->CreateMinNum(a, b) : builder->CreateMaxNum(a, b);
+  };
+  // LLVM 15 cannot select any min or max of half vectors on x86 without AVX-512 FP16, and the guard would let the
+  // vectoriser make one, so f16 keeps minnum, which it never vectorises
+  if (!compile_config.fast_math || !arch_is_cpu(current_arch()) ||
+      lhs->getType()->getScalarType()->isHalfTy()) {
+    return min_max(lhs, rhs);
+  }
+  // A NaN operand becomes the infinity min or max ignores, so the result skips NaN as minnum does, and the nnan flag
+  // that follows is true: with it LLVM vectorises a running min or max, which it does not for minnum without it
+  llvm::IRBuilderBase::FastMathFlagGuard flag_guard(*builder);
+  auto min_max_flags = builder->getFastMathFlags();
+  // ninf would make that infinity poison
+  builder->clearFastMathFlags();
+  auto ignored = llvm::ConstantFP::getInfinity(lhs->getType(), !is_min);
+  auto guarded = [&](llvm::Value *value) {
+    return builder->CreateSelect(builder->CreateFCmpUNO(value, value),
+                                 ignored, value);
+  };
+  auto lhs_guarded = guarded(lhs);
+  auto rhs_guarded = guarded(rhs);
+  min_max_flags.setNoInfs(false);
+  min_max_flags.setNoNaNs();
+  builder->setFastMathFlags(min_max_flags);
+  return min_max(lhs_guarded, rhs_guarded);
+}
+
 void TaskCodeGenLLVM::visit(BinaryOpStmt *stmt) {
   auto op = stmt->op_type;
   auto ret_type = stmt->ret_type;
@@ -677,9 +708,11 @@ void TaskCodeGenLLVM::visit(BinaryOpStmt *stmt) {
   }
 
     if (is_real(ret_type.get_element_type())) {
-      llvm_val[stmt] =
-          builder->CreateMaxNum(llvm_val[stmt->lhs], llvm_val[stmt->rhs]);
+      llvm_val[stmt] = create_real_min_max(false, llvm_val[stmt->lhs],
+                                           llvm_val[stmt->rhs]);
     }
+    BINARYOP_MAX(u8)
+    BINARYOP_MAX(i8)
     BINARYOP_MAX(u16)
     BINARYOP_MAX(i16)
     BINARYOP_MAX(u32)
@@ -689,7 +722,9 @@ void TaskCodeGenLLVM::visit(BinaryOpStmt *stmt) {
     else {
       if (auto tensor_ty = ret_type->cast<TensorType>()) {
         auto elt_ty = tensor_ty->get_element_type();
-        TI_ASSERT(elt_ty->is_primitive(PrimitiveTypeID::u16) ||
+        TI_ASSERT(elt_ty->is_primitive(PrimitiveTypeID::u8) ||
+                  elt_ty->is_primitive(PrimitiveTypeID::i8) ||
+                  elt_ty->is_primitive(PrimitiveTypeID::u16) ||
                   elt_ty->is_primitive(PrimitiveTypeID::i16) ||
                   elt_ty->is_primitive(PrimitiveTypeID::u32) ||
                   elt_ty->is_primitive(PrimitiveTypeID::i32) ||
@@ -714,9 +749,11 @@ void TaskCodeGenLLVM::visit(BinaryOpStmt *stmt) {
   }
 
     if (is_real(ret_type.get_element_type())) {
-      llvm_val[stmt] =
-          builder->CreateMinNum(llvm_val[stmt->lhs], llvm_val[stmt->rhs]);
+      llvm_val[stmt] = create_real_min_max(true, llvm_val[stmt->lhs],
+                                           llvm_val[stmt->rhs]);
     }
+    BINARYOP_MIN(u8)
+    BINARYOP_MIN(i8)
     BINARYOP_MIN(u16)
     BINARYOP_MIN(i16)
     BINARYOP_MIN(u32)
@@ -726,7 +763,9 @@ void TaskCodeGenLLVM::visit(BinaryOpStmt *stmt) {
     else {
       if (auto tensor_ty = ret_type->cast<TensorType>()) {
         auto elt_ty = tensor_ty->get_element_type();
-        TI_ASSERT(elt_ty->is_primitive(PrimitiveTypeID::u16) ||
+        TI_ASSERT(elt_ty->is_primitive(PrimitiveTypeID::u8) ||
+                  elt_ty->is_primitive(PrimitiveTypeID::i8) ||
+                  elt_ty->is_primitive(PrimitiveTypeID::u16) ||
                   elt_ty->is_primitive(PrimitiveTypeID::i16) ||
                   elt_ty->is_primitive(PrimitiveTypeID::u32) ||
                   elt_ty->is_primitive(PrimitiveTypeID::i32) ||
@@ -1596,6 +1635,11 @@ void TaskCodeGenLLVM::visit(GlobalStoreStmt *stmt) {
     } else {
       TI_NOT_IMPLEMENTED;
     }
+  } else if (auto tensor_type = stmt->val->ret_type->cast<TensorType>()) {
+    // A tensor in a field or an ndarray is aligned to its element, not to the LLVM vector type
+    builder->CreateAlignedStore(
+        llvm_val[stmt->val], llvm_val[stmt->dest],
+        llvm::MaybeAlign(data_type_size(tensor_type->get_element_type())));
   } else {
     builder->CreateStore(llvm_val[stmt->val], llvm_val[stmt->dest]);
   }
@@ -1637,6 +1681,12 @@ void TaskCodeGenLLVM::create_global_load(GlobalLoadStmt *stmt,
     if (should_cache_as_read_only) {
       llvm_val[stmt] =
           create_intrinsic_load(ptr, tlctx->get_data_type(stmt->ret_type));
+    } else if (auto tensor_type = stmt->ret_type->cast<TensorType>()) {
+      // A tensor in a field or an ndarray is aligned to its element, not to the LLVM vector type
+      llvm_val[stmt] = builder->CreateAlignedLoad(
+          tlctx->get_data_type(stmt->ret_type), ptr,
+          llvm::MaybeAlign(
+              data_type_size(tensor_type->get_element_type())));
     } else {
       llvm_val[stmt] =
           builder->CreateLoad(tlctx->get_data_type(stmt->ret_type), ptr);
@@ -1843,15 +1893,22 @@ void TaskCodeGenLLVM::visit(GetChStmt *stmt) {
         stmt->output_snode->get_ch_from_parent_func_name(),
         builder->CreateBitCast(llvm_val[stmt->input_ptr],
                                llvm::PointerType::getInt8PtrTy(*llvm_context)));
+    // A field read as one tensor starts at its first component, and its components follow it in the cell
+    auto pointee = stmt->ret_type.ptr_removed();
     llvm_val[stmt] = builder->CreateBitCast(
-        ch, llvm::PointerType::get(StructCompilerLLVM::get_llvm_node_type(
-                                       module.get(), stmt->output_snode),
-                                   0));
+        ch, llvm::PointerType::get(
+                pointee->is<TensorType>()
+                    ? tlctx->get_data_type(pointee)
+                    : StructCompilerLLVM::get_llvm_node_type(
+                          module.get(), stmt->output_snode),
+                0));
   }
 }
 
 void TaskCodeGenLLVM::visit(MatrixPtrStmt *stmt) {
-  if (stmt->offset_used_as_index()) {
+  // A field read as one tensor is indexed like a local tensor; only a dynamically indexed field takes a byte offset
+  if (stmt->offset_used_as_index() ||
+      stmt->origin->ret_type.ptr_removed()->is<TensorType>()) {
     auto type = tlctx->get_data_type(stmt->origin->ret_type.ptr_removed());
 
     auto casted_ptr = builder->CreateBitCast(llvm_val[stmt->origin],

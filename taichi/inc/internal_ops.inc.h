@@ -43,6 +43,9 @@ PER_INTERNAL_OP(subgroupInclusiveMax)
 PER_INTERNAL_OP(subgroupInclusiveAnd)
 PER_INTERNAL_OP(subgroupInclusiveOr)
 PER_INTERNAL_OP(subgroupInclusiveXor)
+PER_INTERNAL_OP(subgroupShuffle)
+PER_INTERNAL_OP(subgroupShuffleUp)
+PER_INTERNAL_OP(subgroupShuffleDown)
 
 // CUDA
 PER_INTERNAL_OP(block_barrier)

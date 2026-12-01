@@ -149,6 +149,31 @@ AliasResult alias_analysis(Stmt *var1, Stmt *var2) {
     return uncertain ? AliasResult::uncertain : AliasResult::same;
   }
 
+  // A constant component of a field read as one tensor (all components placed under one dense SNode) lies in a
+  // cell of that SNode, and places under different parent SNodes never share memory
+  auto place_parent = [](Stmt *s) -> SNode * {
+    if (auto matrix_ptr = s->cast<MatrixPtrStmt>()) {
+      if (!matrix_ptr->offset->is<ConstStmt>()) {
+        return nullptr;
+      }
+      s = matrix_ptr->origin;
+      if (!s->ret_type.ptr_removed()->is<TensorType>()) {
+        return nullptr;
+      }
+    }
+    auto ptr = s->cast<GlobalPtrStmt>();
+    return ptr != nullptr && ptr->snode->type == SNodeType::place
+               ? ptr->snode->parent
+               : nullptr;
+  };
+  if (var1->is<MatrixPtrStmt>() || var2->is<MatrixPtrStmt>()) {
+    SNode *parent1 = place_parent(var1);
+    SNode *parent2 = place_parent(var2);
+    if (parent1 != nullptr && parent2 != nullptr && parent1 != parent2) {
+      return AliasResult::different;
+    }
+  }
+
   // If both statements are GlobalPtrStmts or GetChStmts, we can check by
   // SNode::id.
   auto get_snode_id = [](Stmt *s) {

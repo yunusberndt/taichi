@@ -388,6 +388,9 @@ void Operations::init_internals() {
   POLY_OP(subgroupInclusiveAnd, false, Signature({}, {ValueT}, ValueT));
   POLY_OP(subgroupInclusiveOr, false, Signature({}, {ValueT}, ValueT));
   POLY_OP(subgroupInclusiveXor, false, Signature({}, {ValueT}, ValueT));
+  POLY_OP(subgroupShuffle, false, Signature({}, {ValueT, !u32}, ValueT));
+  POLY_OP(subgroupShuffleUp, false, Signature({}, {ValueT, !u32}, ValueT));
+  POLY_OP(subgroupShuffleDown, false, Signature({}, {ValueT, !u32}, ValueT));
 
 #undef POLY_OP
 #undef PLAIN_OP

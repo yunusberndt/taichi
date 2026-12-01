@@ -117,10 +117,13 @@ void make_thread_local_offload(OffloadedStmt *offload) {
     auto valid_global_tmps =
         find_global_reduction_destinations<GlobalTemporaryStmt>(
             offload, [](auto *) { return true; });
-    // gather dest of MatrixPtrStmt(GlobalPtrStmt, offset)
+    // gather dest of MatrixPtrStmt(GlobalPtrStmt, offset): one fixed component of a 0-D vector or matrix field
     auto valid_matrix_ptrs = find_global_reduction_destinations<MatrixPtrStmt>(
-        offload,
-        [](MatrixPtrStmt *dest) { return dest->origin->is<GlobalPtrStmt>(); });
+        offload, [](MatrixPtrStmt *dest) {
+          auto origin = dest->origin->cast<GlobalPtrStmt>();
+          return origin != nullptr && origin->indices.empty() &&
+                 dest->offset->is<ConstStmt>();
+        });
 
     std::copy(valid_global_ptrs.begin(), valid_global_ptrs.end(),
               std::back_inserter(valid_reduction_values));
@@ -196,10 +199,21 @@ void make_thread_local_offload(OffloadedStmt *offload) {
           tls_offset, TypeFactory::get_instance().get_pointer_type(data_type));
       // TODO: do not use global load from TLS.
       auto tls_load = offload->tls_epilogue->push_back<GlobalLoadStmt>(tls_ptr);
-      auto global_ptr = offload->tls_epilogue->insert(
-          std::unique_ptr<Stmt>(
-              (Stmt *)irpass::analysis::clone(dest.first).release()),
-          -1);
+      Stmt *global_ptr = nullptr;
+      if (auto matrix_ptr = dest.first->cast<MatrixPtrStmt>()) {
+        // The component's pointer and offset are statements of the loop body, which the epilogue cannot use
+        auto origin = offload->tls_epilogue->insert(
+            irpass::analysis::clone(matrix_ptr->origin), -1);
+        auto offset = offload->tls_epilogue->insert(
+            irpass::analysis::clone(matrix_ptr->offset), -1);
+        global_ptr =
+            offload->tls_epilogue->push_back<MatrixPtrStmt>(origin, offset);
+      } else {
+        global_ptr = offload->tls_epilogue->insert(
+            std::unique_ptr<Stmt>(
+                (Stmt *)irpass::analysis::clone(dest.first).release()),
+            -1);
+      }
       offload->tls_epilogue->insert(
           AtomicOpStmt::make_for_reduction(dest.second, global_ptr, tls_load),
           -1);

@@ -20,8 +20,8 @@ struct KernelProfileTracedRecord {
   int block_size{0};
   int active_blocks_per_multiprocessor{0};
   // kernel time
-  float kernel_elapsed_time_in_ms{0.0};
-  float time_since_base{0.0};        // for Timeline
+  double kernel_elapsed_time_in_ms{0.0};
+  double time_since_base{0.0};       // for Timeline
   std::string name;                  // kernel name
   std::vector<float> metric_values;  // user selected metrics
 };

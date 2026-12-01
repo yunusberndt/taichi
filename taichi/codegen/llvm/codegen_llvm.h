@@ -133,6 +133,10 @@ class TaskCodeGenLLVM : public IRVisitor, public LLVMModuleBuilder {
       std::function<llvm::Value *(llvm::Value *, llvm::Type *)> f,
       bool on_self = false);
 
+  llvm::Value *create_real_min_max(bool is_min,
+                                   llvm::Value *lhs,
+                                   llvm::Value *rhs);
+
   std::unique_ptr<RuntimeObject> emit_struct_meta_object(SNode *snode);
 
   llvm::Value *emit_struct_meta(SNode *snode);

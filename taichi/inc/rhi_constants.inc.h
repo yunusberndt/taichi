@@ -39,6 +39,13 @@ PER_DEVICE_CAPABILITY(spirv_has_subgroup_arithmetic)
 PER_DEVICE_CAPABILITY(spirv_has_subgroup_ballot)
 PER_DEVICE_CAPABILITY(spirv_has_non_semantic_info)
 PER_DEVICE_CAPABILITY(spirv_has_no_integer_wrap_decoration)
+PER_DEVICE_CAPABILITY(spirv_has_shared_atomic_int64)  // on shared arrays
+PER_DEVICE_CAPABILITY(spirv_has_subgroup_extended_types)  // 8/16/64-bit int, f16
+PER_DEVICE_CAPABILITY(spirv_has_subgroup_shuffle)
+PER_DEVICE_CAPABILITY(spirv_has_subgroup_shuffle_relative)
+PER_DEVICE_CAPABILITY(spirv_has_storage_buffer_8bit_access)
+PER_DEVICE_CAPABILITY(spirv_has_uniform_and_storage_buffer_8bit_access)
+PER_DEVICE_CAPABILITY(spirv_has_storage_push_constant_8)
 #endif
 
 #ifdef PER_BUFFER_FORMAT

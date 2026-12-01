@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -406,6 +407,12 @@ void VulkanPipeline::create_shader_stages(const Params &params) {
     shader_stage_info.stage = code_view.stage;
     shader_stage_info.module = shader_module;
     shader_stage_info.pName = "main";
+    // SubgroupSize then reads the width the driver runs the shader at, which can be below the device's subgroupSize
+    if (code_view.stage == VK_SHADER_STAGE_COMPUTE_BIT &&
+        ti_device_.vk_caps().subgroup_size_control) {
+      shader_stage_info.flags |=
+          VK_PIPELINE_SHADER_STAGE_CREATE_ALLOW_VARYING_SUBGROUP_SIZE_BIT_EXT;
+    }
 
     shader_modules_.push_back(shader_module);
   }
@@ -1594,6 +1601,19 @@ void VulkanDevice::init_vulkan_structs(Params &params) {
              "Failed to allocate initial descriptor pool");
 
   vkGetPhysicalDeviceProperties(physical_device_, &vk_device_properties_);
+
+  // Timestamps restart at 2^timestampValidBits (every 95 min on the HD 630), so
+  // profiler durations are taken modulo that and stay right across a restart
+  uint32_t family_count = 0;
+  vkGetPhysicalDeviceQueueFamilyProperties(physical_device_, &family_count,
+                                           nullptr);
+  std::vector<VkQueueFamilyProperties> families(family_count);
+  vkGetPhysicalDeviceQueueFamilyProperties(physical_device_, &family_count,
+                                           families.data());
+  uint32_t valid_bits =
+      families[compute_queue_family_index_].timestampValidBits;
+  timestamp_mask_ =
+      valid_bits >= 64 ? ~uint64_t(0) : (uint64_t(1) << valid_bits) - 1;
 }
 
 VulkanDevice::~VulkanDevice() {
@@ -1942,8 +1962,8 @@ void VulkanDevice::profiler_sync() {
     vkGetQueryPoolResults(vk_device(), query_pool, 0, 2, sizeof(uint64_t) * 2,
                           &t, sizeof(uint64_t),
                           VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
-    duration_ms = (t[1] - t[0]) * vk_device_properties_.limits.timestampPeriod /
-                  1000000.0;
+    duration_ms = static_cast<double>((t[1] - t[0]) & timestamp_mask_) *
+                  vk_device_properties_.limits.timestampPeriod / 1000000.0;
     sampled_records_.push_back(std::make_pair(kernel_name, duration_ms));
   }
   samplers_.clear();
@@ -2029,7 +2049,16 @@ StreamSemaphore VulkanStream::submit(
 
   auto fence = vkapi::create_fence(buffer->device, 0);
 
-  // Resource tracking, check previously submitted commands
+  // Resource tracking: a command list whose fence has signalled is done, so what it holds, the buffers bound to its
+  // descriptor sets among it, is released now rather than at the next full sync
+  submitted_cmdbuffers_.erase(
+      std::remove_if(submitted_cmdbuffers_.begin(), submitted_cmdbuffers_.end(),
+                     [](const TrackedCmdbuf &tracked) {
+                       return vkGetFenceStatus(tracked.fence->device,
+                                               tracked.fence->fence) ==
+                              VK_SUCCESS;
+                     }),
+      submitted_cmdbuffers_.end());
   submitted_cmdbuffers_.push_back(TrackedCmdbuf{fence, buffer});
 
   BAIL_ON_VK_BAD_RESULT_NO_RETURN(
