@@ -1,8 +1,12 @@
 #include "taichi/rhi/vulkan/vulkan_device_creator.h"
 
+#include <algorithm>
 #include <iostream>
+#include <map>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <unordered_set>
 #include <vector>
 
@@ -19,6 +23,19 @@ namespace {
 const std::vector<const char *> kValidationLayers = {
     "VK_LAYER_KHRONOS_validation",
 };
+
+// An instance lives until the process exits and is handed to every later creator asking for the same API version,
+// validation layer and instance extensions, together with the capabilities its creation recorded.
+struct KeptInstance {
+  VkInstance instance{VK_NULL_HANDLE};
+  bool enable_validation_layer{false};
+  bool surface{false};
+  bool physical_device_features2{false};
+  uint32_t vk_api_version{0};
+};
+std::mutex kept_instances_mutex;
+std::map<std::tuple<uint32_t, bool, std::vector<std::string>>, KeptInstance>
+    kept_instances;
 
 bool check_validation_layer_support() {
   uint32_t layer_count;
@@ -290,11 +307,28 @@ VulkanDeviceCreator::~VulkanDeviceCreator() {
                                       kNoVkAllocCallbacks);
   }
   vkDestroyDevice(device_, kNoVkAllocCallbacks);
-  vkDestroyInstance(instance_, kNoVkAllocCallbacks);
 }
 
 void VulkanDeviceCreator::create_instance(uint32_t vk_api_version,
                                           bool manual_create) {
+  // Intel's Windows driver takes about 2.6 s to create an instance, which every ti.init after a ti.reset would pay
+  std::vector<std::string> requested_extensions =
+      params_.additional_instance_extensions;
+  std::sort(requested_extensions.begin(), requested_extensions.end());
+  const auto key = std::make_tuple(
+      vk_api_version, params_.enable_validation_layer, requested_extensions);
+  std::lock_guard<std::mutex> lock(kept_instances_mutex);
+  if (auto kept = kept_instances.find(key); kept != kept_instances.end()) {
+    instance_ = kept->second.instance;
+    params_.enable_validation_layer = kept->second.enable_validation_layer;
+    ti_device_->vk_caps().surface = kept->second.surface;
+    ti_device_->vk_caps().physical_device_features2 =
+        kept->second.physical_device_features2;
+    ti_device_->vk_caps().vk_api_version = kept->second.vk_api_version;
+    VulkanLoader::instance().load_instance(instance_);
+    return;
+  }
+
   VkApplicationInfo app_info{};
   app_info.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
   app_info.pApplicationName = "Taichi Vulkan Backend";
@@ -411,6 +445,10 @@ void VulkanDeviceCreator::create_instance(uint32_t vk_api_version,
   }
 
   VulkanLoader::instance().load_instance(instance_);
+  kept_instances[key] = {instance_, params_.enable_validation_layer,
+                         ti_device_->vk_caps().surface,
+                         ti_device_->vk_caps().physical_device_features2,
+                         ti_device_->vk_caps().vk_api_version};
 }
 
 void VulkanDeviceCreator::setup_debug_messenger() {
