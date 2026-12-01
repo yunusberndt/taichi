@@ -72,5 +72,7 @@ def test_func_random_argument_dup_eval():
     def kern() -> ti.f32:
         return func(ti.random()).norm_sqr()
 
+    # Vulkan allows sin and cos an absolute error of 2**-11 each on [-pi, pi], which can move the sum of their squares
+    # by 2*sqrt(2)*2**-11; an argument drawn once for sin and again for cos moves the sum further in nearly every call
     for i in range(4):
-        assert kern() == test_utils.approx(1.0, rel=5e-5)
+        assert kern() == test_utils.approx(1.0, rel=3 * 2**-11)
