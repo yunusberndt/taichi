@@ -319,7 +319,8 @@ VulkanDeviceCreator::~VulkanDeviceCreator() {
 
 void VulkanDeviceCreator::create_instance(uint32_t vk_api_version,
                                           bool manual_create) {
-  // Intel's Windows driver takes about 2.6 s to create an instance, which every ti.init after a ti.reset would pay
+  // Kept across ti.reset, so a ti.init skips creating an instance: Intel's Windows driver takes 2.6 s for one with no
+  // other instance open, and 0.2 s beside the probe instance VulkanLoader::check_vulkan_device leaves open
   std::vector<std::string> requested_extensions =
       params_.additional_instance_extensions;
   std::sort(requested_extensions.begin(), requested_extensions.end());
