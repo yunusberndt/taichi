@@ -76,7 +76,9 @@ bool VulkanLoader::check_vulkan_device() {
     }
   } while (false);
 
-  if (instance) {
+  // Left open once a device is found: beside an open instance, Intel's Windows driver creates the device's in 0.2 s, not
+  // 2.6 s.  Nothing calls it again, since AMD's switchable-graphics layer crashes calls to an instance older than another
+  if (instance && !found_device_with_compute) {
     vkDestroyInstance(instance, kNoVkAllocCallbacks);
   }
 
