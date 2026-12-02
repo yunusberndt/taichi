@@ -112,7 +112,10 @@ def test_multiple_shared_array():
 
     calc(v_arr, d_arr, reference)
     calc_shared_array(v_arr, d_arr, a_arr)
-    assert np.allclose(reference, a_arr, rtol=1e-4)
+    # Two float32 sums of the same N terms in different orders differ by about sqrt(N) rounding units of the terms'
+    # absolute sum, which the result, v[i] * sum(d), says nothing about when sum(d) nears zero
+    tolerance = np.sqrt(N) * np.finfo(np.float32).eps / 2 * np.abs(v_arr) * np.sum(np.abs(d_arr))
+    assert np.all(np.abs(a_arr - reference) <= tolerance)
 
 
 @test_utils.test(arch=[ti.cuda, ti.vulkan, ti.amdgpu])
